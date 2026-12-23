@@ -21,8 +21,10 @@
 //! at the size in the header: many textures ship without their top one or
 //! two levels, in which case the largest level present is used.
 //!
-//! Arrays (type 166) and cubemaps (type 177) store several images and are
-//! not handled yet.
+//! Cubemaps (type 177) store six faces per level, like the probes (type 183).
+//! Volumes (type 174, colour-grading LUTs among them) store `depth` slices per
+//! level; the depth is the first `u32` after the fields above. Arrays (type 166)
+//! are not in the current game.
 
 use std::path::Path;
 
@@ -34,6 +36,7 @@ use crate::header::CommonHeader;
 
 pub const KIND_ARRAY: u16 = 166;
 pub const KIND_CUBEMAP: u16 = 177;
+pub const KIND_VOLUME: u16 = 174;
 /// Reflection probes of levels (`<N>_cross.hdr` in `H.LightMap`): a BC6H cube
 /// map, six faces per mip level (see [`CubeTexture`]).
 pub const KIND_PROBE: u16 = 183;
@@ -50,6 +53,8 @@ pub enum Format {
     Bgra8,
     A8,
     R16,
+    /// DXGI R10G10B10A2_UNORM (code 33, the `.cube` colour-grading LUTs).
+    Rgb10A2,
 }
 
 impl Format {
@@ -63,6 +68,7 @@ impl Format {
             10 => Format::Bgra8,
             12 => Format::A8,
             30 => Format::R16,
+            33 => Format::Rgb10A2,
             34 => Format::Bc7,
             35 => Format::Bc6h,
             _ => return None,
@@ -70,7 +76,7 @@ impl Format {
     }
 
     pub fn is_block_compressed(self) -> bool {
-        !matches!(self, Format::Bgra8 | Format::A8 | Format::R16)
+        !matches!(self, Format::Bgra8 | Format::A8 | Format::R16 | Format::Rgb10A2)
     }
 
     /// Bytes per 4x4 block, or per pixel for uncompressed formats.
@@ -78,7 +84,7 @@ impl Format {
         match self {
             Format::Bc1 | Format::Bc4 => 8,
             Format::Bc2 | Format::Bc3 | Format::Bc5 | Format::Bc6h | Format::Bc7 => 16,
-            Format::Bgra8 => 4,
+            Format::Bgra8 | Format::Rgb10A2 => 4,
             Format::A8 => 1,
             Format::R16 => 2,
         }
@@ -107,6 +113,7 @@ impl Format {
             Format::Bgra8 => 87,
             Format::A8 => 65,
             Format::R16 => 56,
+            Format::Rgb10A2 => 24,
         }
     }
 }
@@ -126,6 +133,8 @@ pub struct TextureHeader {
     pub body_height: u16,
     /// Bytes after the fields above.
     pub rest_len: usize,
+    /// Slices of a volume texture (type 174); 1 for every other type.
+    pub depth: u32,
 }
 
 impl TextureHeader {
@@ -146,7 +155,15 @@ impl TextureHeader {
         let height = r.u16()?;
         let body_width = r.u16()?;
         let body_height = r.u16()?;
-        let rest_len = r.rest().len();
+        let rest = r.rest();
+        let rest_len = rest.len();
+        // Noise volumes (`*_vn`) are stored as type 177 with a 0 where cube maps have a 1
+        let depth = match rest {
+            [a, b, c, d, ..] if common.kind == KIND_VOLUME => u32::from_le_bytes([*a, *b, *c, *d]),
+            [a, b, c, d, 0, ..] if common.kind == KIND_CUBEMAP => u32::from_le_bytes([*a, *b, *c, *d]),
+            _ => 1,
+        };
+        ensure!((1..=4096).contains(&depth), "implausible texture depth {depth}");
         let format = Format::from_code(format_code);
         Ok(TextureHeader {
             common,
@@ -161,6 +178,7 @@ impl TextureHeader {
             body_width,
             body_height,
             rest_len,
+            depth,
         })
     }
 
@@ -172,8 +190,9 @@ impl TextureHeader {
         let (w, h) = (u32::from(self.width), u32::from(self.height));
         ensure!(w > 0 && h > 0, "texture has zero size");
         let levels = 32 - w.max(h).leading_zeros();
+        let levels = levels.max(32 - self.depth.leading_zeros());
         Ok((0..levels)
-            .map(|l| format.image_size(w >> l, h >> l))
+            .map(|l| format.image_size(w >> l, h >> l) * (self.depth >> l).max(1) as usize)
             .collect())
     }
 }
@@ -184,7 +203,11 @@ pub struct Texture {
     /// Size of `mips[0]`; smaller than the header's when top levels are missing.
     pub width: u32,
     pub height: u32,
-    /// Mip levels, largest first.
+    /// Images in each level: 6 faces (+X, -X, +Y, -Y, +Z, -Z) for a cube map, else 1.
+    pub layers: u32,
+    /// Slices of `mips[0]` (a volume texture); 1 for flat textures.
+    pub depth: u32,
+    /// Mip levels, largest first; a level holds its faces or slices one after the other.
     pub mips: Vec<Vec<u8>>,
 }
 
@@ -203,17 +226,34 @@ impl TextureHeader {
         self.layout_layers(1, body_len, full_len)
     }
 
+    /// The images per mip level (6 for a cube map; an array's count is found from the part
+    /// sizes, as its header does not hold it in a known place) and where the levels are.
+    pub fn layers_layout(&self, body_len: usize, full_len: usize) -> Result<(usize, Layout)> {
+        match self.common.kind {
+            KIND_CUBEMAP if self.depth == 1 => Ok((6, self.layout_layers(6, body_len, full_len)?)),
+            KIND_ARRAY => (1..=512)
+                .find_map(|n| self.layout_layers(n, body_len, full_len).ok().map(|l| (n, l)))
+                .with_context(|| format!("no layer count fits the array parts ({full_len} F. bytes, {body_len} B. bytes)")),
+            _ => Ok((1, self.layout(body_len, full_len)?)),
+        }
+    }
+
     /// Like [`TextureHeader::layout`] for a texture whose every mip level holds
     /// `layers` images (6 for a cube map).
     pub fn layout_layers(&self, layers: usize, body_len: usize, full_len: usize) -> Result<Layout> {
         let sizes: Vec<usize> = self.level_sizes()?.iter().map(|s| s * layers).collect();
         let (body, full) = (usize::from(self.body_mips), usize::from(self.full_mips));
         ensure!(body + full > 0, "texture has no mip levels");
-        let first = (0..sizes.len())
-            .find(|&k| {
-                let fits = |from: usize, count: usize, len: usize| sizes.get(from..from + count).is_some_and(|s| s.iter().sum::<usize>() == len);
-                fits(k, full, full_len) && fits(k + full, body, body_len)
-            })
+        let fits = |from: usize, count: usize, len: usize| sizes.get(from..from + count).is_some_and(|s| s.iter().sum::<usize>() == len);
+        let find = |body: usize| (0..sizes.len()).find(|&k| fits(k, full, full_len) && fits(k + full, body, body_len));
+        // A few textures ship their F. levels without the B. part (not in B.Texture at all):
+        // the smaller levels are then missing and only the F. ones are read
+        if let (None, 0, true) = (find(body), body_len, full > 0) {
+            if let Some(first) = find(0) {
+                return Ok(Layout { first, full, body: 0 });
+            }
+        }
+        let first = find(body)
             .with_context(|| {
                 let (w, h) = (self.width, self.height);
                 format!("{full} F. levels ({full_len} bytes) + {body} B. levels ({body_len} bytes) fit no part of the {w}x{h} chain {sizes:?}")
@@ -352,23 +392,20 @@ impl Texture {
         if header.common.kind == KIND_PROBE {
             bail!("a reflection probe (type {KIND_PROBE}) is a cube map: use CubeTexture");
         }
-        if header.common.kind == KIND_ARRAY || header.common.kind == KIND_CUBEMAP {
-            bail!(
-                "texture arrays and cubemaps (type {}) are not supported yet",
-                header.common.kind
-            );
-        }
-        let layout = header.layout(body.len(), full.len())?;
-        let sizes = header.level_sizes()?;
+        let (layers, layout) = header.layers_layout(body.len(), full.len())?;
+        let sizes: Vec<usize> = header.level_sizes()?.iter().map(|s| s * layers).collect();
         let format = header.format.unwrap();
         let mips = split_levels(&sizes, &layout, body, full);
         let width = (u32::from(header.width) >> layout.first).max(1);
         let height = (u32::from(header.height) >> layout.first).max(1);
+        let depth = (header.depth >> layout.first).max(1);
         Ok(Texture {
             header,
             format,
             width,
             height,
+            layers: layers as u32,
+            depth,
             mips,
         })
     }
@@ -391,6 +428,11 @@ impl Texture {
         const DDSCAPS_COMPLEX: u32 = 0x8;
         const DDSCAPS_TEXTURE: u32 = 0x1000;
         const DDSCAPS_MIPMAP: u32 = 0x40_0000;
+        const DDSD_DEPTH: u32 = 0x80_0000;
+        const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0x200 | 0xFC00;
+        const DDSCAPS2_VOLUME: u32 = 0x20_0000;
+        let cube = self.layers == 6 && self.header.common.kind == KIND_CUBEMAP;
+        let (array, volume) = (self.layers > 1 && !cube, self.depth > 1);
 
         let fourcc = |s: &[u8; 4]| u32::from_le_bytes(*s);
         let four_cc = match self.format {
@@ -398,12 +440,17 @@ impl Texture {
             Format::Bc2 => fourcc(b"DXT3"),
             Format::Bc3 => fourcc(b"DXT5"),
             Format::Bc4 => fourcc(b"ATI1"),
-            Format::Bc5 => fourcc(b"ATI2"),
+            Format::Bc5 if !array => fourcc(b"ATI2"),
             _ => fourcc(b"DX10"),
         };
+        // An array needs the DX10 header for its count
+        let four_cc = if array { fourcc(b"DX10") } else { four_cc };
         let mut caps = DDSCAPS_TEXTURE;
         if self.mips.len() > 1 {
             caps |= DDSCAPS_COMPLEX | DDSCAPS_MIPMAP;
+        }
+        if cube || volume {
+            caps |= DDSCAPS_COMPLEX;
         }
         let data_len: usize = self.mips.iter().map(Vec::len).sum();
         let mut out = Vec::with_capacity(4 + 124 + 20 + data_len);
@@ -415,11 +462,12 @@ impl Texture {
             | DDSD_WIDTH
             | DDSD_PIXELFORMAT
             | DDSD_MIPMAPCOUNT
-            | DDSD_LINEARSIZE);
+            | DDSD_LINEARSIZE
+            | if volume { DDSD_DEPTH } else { 0 });
         put(self.height);
         put(self.width);
-        put(self.mips[0].len() as u32);
-        put(0); // depth
+        put((self.mips[0].len() / (self.layers * self.depth) as usize) as u32);
+        put(if volume { self.depth } else { 0 });
         put(self.mips.len() as u32);
         for _ in 0..11 {
             put(0);
@@ -432,26 +480,68 @@ impl Texture {
             put(0);
         }
         put(caps);
-        for _ in 0..4 {
+        put(if cube {
+            DDSCAPS2_CUBEMAP_ALLFACES
+        } else if volume {
+            DDSCAPS2_VOLUME
+        } else {
+            0
+        });
+        for _ in 0..3 {
             put(0);
         }
         if four_cc == fourcc(b"DX10") {
             put(self.format.dxgi());
-            put(3); // D3D10_RESOURCE_DIMENSION_TEXTURE2D
-            put(0);
-            put(1); // array size
+            put(if volume { 4 } else { 3 }); // D3D10_RESOURCE_DIMENSION_TEXTURE3D / 2D
+            put(if cube { 0x4 } else { 0 }); // D3D10_RESOURCE_MISC_TEXTURECUBE
+            put(if array { self.layers } else { 1 }); // array size
             put(0);
         }
-        for mip in &self.mips {
-            out.extend_from_slice(mip);
+        if self.layers > 1 {
+            // DDS stores a cube map or array image by image, each with all its levels
+            let n_layers = self.layers as usize;
+            for face in 0..n_layers {
+                for mip in &self.mips {
+                    let n = mip.len() / n_layers;
+                    out.extend_from_slice(&mip[face * n..(face + 1) * n]);
+                }
+            }
+        } else {
+            for mip in &self.mips {
+                out.extend_from_slice(mip);
+            }
         }
         out
     }
 
-    /// Decodes the top mip level to 8-bit RGBA (BC6H is clamped to [0, 1]).
+    /// How many images the top level holds (cube faces or volume slices); `to_rgba` puts
+    /// them side by side, so the picture is `images` times as wide as one image.
+    pub fn images(&self) -> u32 {
+        self.layers * self.depth
+    }
+
+    /// Decodes the top mip level to 8-bit RGBA (BC6H is clamped to [0, 1]); the faces of a
+    /// cube map or the slices of a volume are laid out left to right.
     pub fn to_rgba(&self) -> Result<Vec<u8>> {
+        let n = self.images() as usize;
+        if n == 1 {
+            return self.image_rgba(&self.mips[0]);
+        }
         let (w, h) = (self.width as usize, self.height as usize);
-        let top = &self.mips[0];
+        let size = self.mips[0].len() / n;
+        let mut out = vec![0u8; w * n * h * 4];
+        for i in 0..n {
+            let img = self.image_rgba(&self.mips[0][i * size..(i + 1) * size])?;
+            for y in 0..h {
+                let dst = (y * w * n + i * w) * 4;
+                out[dst..dst + w * 4].copy_from_slice(&img[y * w * 4..(y + 1) * w * 4]);
+            }
+        }
+        Ok(out)
+    }
+
+    fn image_rgba(&self, top: &[u8]) -> Result<Vec<u8>> {
+        let (w, h) = (self.width as usize, self.height as usize);
         let block_format = match self.format {
             Format::Bc1 => Some(bcn_decode::Format::Bc1),
             Format::Bc2 => Some(bcn_decode::Format::Bc2),
@@ -492,13 +582,20 @@ impl Texture {
                     rgba.extend_from_slice(&[v, v, v, 0xFF]);
                 }
             }
+            Format::Rgb10A2 => {
+                for c in top.as_chunks::<4>().0 {
+                    let v = u32::from_le_bytes(*c);
+                    let ch = |s: u32| (((v >> s) & 1023) >> 2) as u8;
+                    rgba.extend_from_slice(&[ch(0), ch(10), ch(20), (v >> 30) as u8 * 85]);
+                }
+            }
             _ => unreachable!(),
         }
         Ok(rgba)
     }
 
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        encode_png(self.width, self.height, &self.to_rgba()?)
+        encode_png(self.width * self.images(), self.height, &self.to_rgba()?)
     }
 }
 
@@ -597,6 +694,27 @@ mod tests {
         assert!(
             Texture::from_parts(header(10, 4, 4, u32::from(KIND_CUBEMAP)), &body, &top).is_err()
         );
+    }
+
+    #[test]
+    fn cube_array_and_volume_layouts() {
+        // BGRA 2x2 with 2 levels: 16 + 4 bytes per image
+        let cube = header_mips(10, 2, 2, u32::from(KIND_CUBEMAP), 2, 0);
+        let tex = Texture::from_parts(cube, &[0; 120], &[]).unwrap();
+        assert_eq!((tex.layers, tex.depth, tex.mips[0].len()), (6, 1, 96));
+        // An array's layer count comes from the part sizes
+        let array = header_mips(10, 2, 2, u32::from(KIND_ARRAY), 2, 0);
+        let tex = Texture::from_parts(array, &[0; 60], &[]).unwrap();
+        assert_eq!((tex.layers, tex.images()), (3, 3));
+        assert_eq!(&tex.to_dds()[128 + 12..128 + 16], 3u32.to_le_bytes()); // DX10 array size
+        // A volume's depth is the first value after the known fields; a missing B. is fine
+        let mut raw = build(&["/Lotus/t_v.png"], "", u32::from(KIND_VOLUME));
+        raw.extend([1, 0, 1, 10]);
+        raw.extend(0u32.to_le_bytes());
+        raw.extend([2, 0, 2, 0, 2, 0, 2, 0]);
+        raw.extend(2u32.to_le_bytes());
+        let tex = Texture::from_parts(TextureHeader::parse(&raw).unwrap(), &[7; 32], &[]).unwrap();
+        assert_eq!((tex.depth, tex.images(), tex.mips.len()), (2, 2, 1));
     }
 
     #[test]

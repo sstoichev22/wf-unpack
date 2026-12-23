@@ -87,6 +87,8 @@ pub const KIND_ANIMFSM: u16 = 383;
 pub const KIND_ANIMTREE: u16 = 388;
 
 const SIGNATURE: [u8; 8] = [0x01, 0xb8, 0x21, 0x61, 0x19, 0xcd, 0x25, 0x02];
+/// The signature and version byte of the same layout in builds from late 2026.
+const SIGNATURE_2026: [u8; 9] = [0x01, 0x4d, 0x5d, 0x4a, 0x61, 0x1f, 0x73, 0xc7, 0xb5];
 const MAX_STR: usize = 4096;
 
 // ---------------------------------------------------------------------------
@@ -110,15 +112,18 @@ impl Graph {
     /// Parses the `H.` and `B.` parts up to the start of the node bodies.
     pub fn parse(head: &[u8], body: &[u8], kind: u16) -> Result<Self> {
         let common = CommonHeader::parse(head).context("common header")?;
+        // Builds from late 2026 number both graph types one higher (384 and 389)
         ensure!(
-            common.kind == kind,
+            common.kind == kind || common.kind == kind + 1,
             "type {} is not a graph of type {kind}",
             common.kind
         );
         let mut r = Reader::at(head, common.len)?;
-        ensure!(r.bytes(8)? == SIGNATURE, "unknown graph signature");
-        let version = r.u8()?;
-        ensure!(version == 57, "unsupported graph version {version}");
+        let sig = r.bytes(9)?;
+        if sig != SIGNATURE_2026 {
+            ensure!(sig[..8] == SIGNATURE, "unknown graph signature");
+            ensure!(sig[8] == 57, "unsupported graph version {}", sig[8]);
+        }
         let parent = r.str32(MAX_STR)?;
         let n = r.u32()? as usize;
         let edge_count = r.u32()? as usize;

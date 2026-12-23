@@ -844,7 +844,7 @@ fn textures_cmd(game: &Path) -> Result<()> {
             .read(e)
             .and_then(|raw| TextureHeader::parse(&raw))
             .and_then(|h| {
-                let layout = h.layout(size(&body, &e.path), size(&full, &e.path))?;
+                let (_, layout) = h.layers_layout(size(&body, &e.path), size(&full, &e.path))?;
                 Ok((h, layout.first))
             });
         let key = match outcome {
@@ -1277,7 +1277,7 @@ fn check_models_cmd(game: &Path) -> Result<()> {
         Ok(pkg)
     };
     let (mut head, mut body, mut full) = (open("H.Misc")?, open("B.Misc")?, open("F.Misc")?);
-    // A path can appear twice in a .toc; the later entry is the live one
+    // A path can appear twice in a .toc; only its live entry is read
     let mut entries: Vec<_> = head
         .toc
         .entries

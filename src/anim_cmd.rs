@@ -395,8 +395,11 @@ pub fn check_anims_cmd(game: &Path) -> Result<()> {
                 }
             }
             Err(err) => {
-                compression.entry(comp).or_insert((0, 0, e.path.clone())).1 += 1;
+                compression.entry(comp.clone()).or_insert((0, 0, e.path.clone())).1 += 1;
                 failed_files += 1;
+                if std::env::var_os("WF_ANIM_LOG").is_some() {
+                    eprintln!("FAILED {} [{comp}]: {:#}", e.path, err.root_cause());
+                }
                 let key = format!("{:#}", err.root_cause()).group_key();
                 let slot = errors.entry(key).or_insert((0, e.path.clone()));
                 slot.0 += 1;

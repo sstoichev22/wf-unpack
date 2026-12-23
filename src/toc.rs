@@ -21,9 +21,12 @@
 //! the root. Paths use `/` and start with one, e.g. `/Lotus/Interface/Foo.png`.
 //!
 //! A path can appear more than once (seven times in `H.Misc`, e.g.
-//! `/Packages.bin`); the later entry is the live one and the earlier has a
-//! zero time. [`Toc::get`] returns the later one, and [`Toc::live_entries`]
-//! leaves the earlier ones out.
+//! `/Packages.bin`). The stale copies have a zero time, and usually come first;
+//! but about a hundred paths per package have their stale copy last (B.Misc's
+//! `TauIkkilyst/InactiveToActiveB_anim.fbx` among them, whose zero-time copy no
+//! longer matches its header). So the live entry is the later one unless that
+//! has a zero time and an earlier one does not. [`Toc::get`] returns the live
+//! entry, and [`Toc::live_entries`] leaves the others out.
 
 use std::collections::HashMap;
 
@@ -139,11 +142,16 @@ impl Toc {
                 len: len as u32,
             });
         }
-        let by_path = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.path.clone(), i))
-            .collect();
+        let mut by_path: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            match by_path.get_mut(&e.path) {
+                Some(live) if e.time == 0 && entries[*live].time != 0 => {}
+                Some(live) => *live = i,
+                None => {
+                    by_path.insert(e.path.clone(), i);
+                }
+            }
+        }
         Ok(Toc {
             entries,
             dir_count: dirs.len() - 1,
@@ -163,7 +171,7 @@ impl Toc {
     }
 
     /// The entries [`Toc::get`] can return, in .toc order: a path that appears more than once
-    /// yields only its later entry.
+    /// yields only its live entry (see the module notes).
     pub fn live_entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries
             .iter()
@@ -248,9 +256,13 @@ pub(crate) mod tests {
 
     /// One 96-byte .toc entry.
     pub fn entry(offset: i64, comp_len: i32, len: i32, parent: i32, name: &str) -> Vec<u8> {
+        entry_at(offset, 1234, comp_len, len, parent, name)
+    }
+
+    pub fn entry_at(offset: i64, time: i64, comp_len: i32, len: i32, parent: i32, name: &str) -> Vec<u8> {
         let mut e = Vec::with_capacity(ENTRY_SIZE);
         e.extend(offset.to_le_bytes());
-        e.extend(1234i64.to_le_bytes());
+        e.extend(time.to_le_bytes());
         e.extend(comp_len.to_le_bytes());
         e.extend(len.to_le_bytes());
         e.extend(0i32.to_le_bytes());
@@ -309,6 +321,19 @@ pub(crate) mod tests {
             (0..3).map(|i| toc.is_live(i)).collect::<Vec<_>>(),
             [false, true, true]
         );
+    }
+
+    #[test]
+    fn a_stale_copy_with_zero_time_is_not_live_even_when_later() {
+        let raw = toc(&[
+            entry(-1, 0, 0, 0, "Lotus"),
+            entry_at(0, 0, 4, 4, 1, "a.txt"),
+            entry_at(4, 99, 4, 4, 1, "a.txt"),
+            entry_at(8, 0, 4, 4, 1, "a.txt"),
+        ]);
+        let toc = Toc::parse(&raw).unwrap();
+        assert_eq!(toc.get("/Lotus/a.txt").unwrap().offset, 4);
+        assert_eq!((0..3).map(|i| toc.is_live(i)).collect::<Vec<_>>(), [false, true, false]);
     }
 
     #[test]

@@ -134,6 +134,20 @@ pub struct SkeletonHeader {
     pub bones: Vec<AnimBone>,
     pub actions: Vec<ActionHeader>,
     pub frame_data_len: u32,
+    /// AC_ENABLED_POSITION_ENHANCE: translations are three 21-bit values in 8 bytes, scaled
+    /// per bone (32 bytes per bone after the key times) instead of per clip.
+    pub enhanced: bool,
+    /// AC_DISABLED: the number of uncompressed keys (bones times frames, 40 bytes each, frame by
+    /// frame after the key times) that replace the frame data; 0 otherwise.
+    pub raw_keys: u32,
+    /// 8-byte records (bone index, cut time as a fraction of the clip) before the frame data,
+    /// one per cut of a bone with flag 16; the per-frame cut bytes say the same.
+    pub side_records: u32,
+    /// Streamed clip: B. holds only the first `resident_len` bytes of the frame data (and ends
+    /// with an end pose of 40 bytes per bone); F. holds the rest in chunks as long as the
+    /// resident part, each starting with a copy of the previous chunk's last frame.
+    pub streamed: bool,
+    pub resident_len: u32,
     /// Root motion of the whole clip: rotation (x, y, z, w) and translation.
     pub root_rotation: [f32; 4],
     pub root_translation: [f32; 3],
@@ -160,7 +174,11 @@ impl AnimHeader {
         let mut r = Reader::at(data, common.len)?;
         r.str32(4096)?;
         r.str32(4096)?;
-        r.skip(90)?;
+        r.skip(86)?;
+        // Streamed clips (Streaming=1) list where each second starts in their F. part
+        let chunk_count = r.u32()? as usize;
+        ensure!(chunk_count < 65536, "implausible stream chunk count {chunk_count}");
+        r.skip(4 * chunk_count)?;
         let skeleton_count = r.u32()? as usize;
         ensure!(
             skeleton_count < 64,
@@ -224,18 +242,30 @@ impl AnimHeader {
                     scale_offset: v3(12),
                 });
             }
-            r.skip(26)?;
+            // 1, or 2 in AC_ENABLED_POSITION_ENHANCE clips, which end the skeleton with 4 more bytes
+            let flags = r.u32()?;
+            let (layout, streamed) = (flags & 0xFF, flags & 0x100 != 0);
+            r.skip(14)?;
+            // For a streamed clip: the bytes of its first frames, kept in B. (the rest is in F.)
+            let resident_len = r.u32()?;
+            let side_records = r.u32()?;
             let frame_data_len = r.u32()?;
             for a in &mut actions {
                 r.skip(12)?;
                 a.frames = r.u32()?;
             }
-            r.skip(8)?;
+            let tail = r.u32()?;
+            r.skip(if layout == 2 { 8 } else { 4 })?;
             skeletons.push(SkeletonHeader {
                 name,
                 bones,
                 actions,
                 frame_data_len,
+                enhanced: layout == 2,
+                raw_keys: if layout == 0 { tail } else { 0 },
+                side_records,
+                streamed,
+                resident_len,
                 root_rotation,
                 root_translation,
             });
@@ -255,6 +285,9 @@ impl AnimHeader {
     }
 }
 
+/// An uncompressed key of an AC_DISABLED clip: rotation, translation and scale.
+type RawKey = ([f32; 4], [f32; 3], [f32; 3]);
+
 /// A channel flag bit, as stored per bone.
 mod flag {
     pub const TRANSLATION: u16 = 1;
@@ -263,13 +296,20 @@ mod flag {
     pub const SCALE: u16 = 8;
     /// No data; like 0 the bone keeps its initial transform.
     pub const STATIC: u16 = 32;
+    /// One byte per frame, first in the bone's data: 1 where the key starts a cut (the pose
+    /// jumps there instead of blending from the previous key; cinematic camera cuts).
+    pub const CUT: u16 = 16;
+    /// Translation as three full floats (cameras).
+    pub const TRANSLATION_F32: u16 = 64;
 }
 
 /// Bytes a bone's flags take in every frame.
-fn channel_size(flags: u16) -> usize {
-    6 * usize::from(flags & flag::TRANSLATION != 0)
+fn channel_size(flags: u16, enhanced: bool) -> usize {
+    (if enhanced { 8 } else { 6 }) * usize::from(flags & flag::TRANSLATION != 0)
         + 6 * usize::from(flags & flag::ROTATION != 0)
         + 4 * usize::from(flags & flag::TRANSLATION_X != 0)
+        + 12 * usize::from(flags & flag::TRANSLATION_F32 != 0)
+        + usize::from(flags & flag::CUT != 0)
         + 6 * usize::from(flags & flag::SCALE != 0)
 }
 
@@ -505,20 +545,45 @@ pub fn parse_events(attributes: &str) -> Vec<AnimEvent> {
 
 /// Decodes every clip of an animation file from its `H.` and `B.` parts.
 pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> {
+    decode_streamed(path, header, body, &[])
+}
+
+/// Like [`decode`], with the `F.Misc` part of a streamed clip.
+pub fn decode_streamed(path: &str, header: &[u8], body: &[u8], stream: &[u8]) -> Result<Vec<Animation>> {
     let h = AnimHeader::parse(header)?;
+    ensure!(
+        h.skeletons.len() == 1 || h.skeletons.iter().all(|s| !s.streamed),
+        "streamed clip with {} skeletons",
+        h.skeletons.len()
+    );
     let attributes = h.common.attributes.clone();
     let events = parse_events(&attributes);
     let mut out = Vec::new();
     let mut pos = 0usize;
     for (skeleton_index, sk) in h.skeletons.iter().enumerate() {
         let nb = sk.bones.len();
+        pos += 8 * sk.side_records as usize;
+        let stored = if sk.streamed { sk.resident_len } else { sk.frame_data_len };
         let end = pos
-            .checked_add(sk.frame_data_len as usize)
+            .checked_add(stored as usize)
             .context("frame data length overflow")?;
-        let frame_data = body
+        let resident = body
             .get(pos..end)
             .context("frame data runs past the end of the body")?;
         pos = end;
+        let joined;
+        let frame_data = if sk.streamed {
+            joined = join_stream(resident, stream, sk.actions.first().map_or(0, |a| a.frame_stride as usize))?;
+            ensure!(
+                joined.len() == sk.frame_data_len as usize,
+                "streamed frames come to {} bytes, not {}",
+                joined.len(),
+                sk.frame_data_len
+            );
+            &joined[..]
+        } else {
+            resident
+        };
         for a in &sk.actions {
             let mut r = Reader::at(body, pos)?;
             let mut tracks = Vec::with_capacity(nb);
@@ -546,7 +611,41 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
                 frames <= (body.len() - r.pos()) / 4,
                 "{frames} frames do not fit in the body"
             );
-            let time_scale: Vec<f32> = (0..frames).map(|_| r.f32()).collect::<Result<_>>()?;
+            let mut time_scale: Vec<f32> = (0..frames).map(|_| r.f32()).collect::<Result<_>>()?;
+            // Per bone: scale and offset of the translation (each three floats and a pad), stored
+            // only when some bone has translation keys
+            let translated = tracks.iter().any(|t| t.flags & flag::TRANSLATION != 0);
+            let bone_scales: Vec<([f32; 3], [f32; 3])> = if sk.enhanced && translated {
+                (0..nb)
+                    .map(|_| {
+                        let v = r.f32x4()?;
+                        let o = r.f32x4()?;
+                        Ok(([v[0], v[1], v[2]], [o[0], o[1], o[2]]))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            // Uncompressed keys: rotation, translation, time, then half-float scale and a pad
+            let raw: Option<Vec<RawKey>> = if sk.raw_keys > 0 {
+                ensure!(
+                    sk.raw_keys as usize == frames * nb,
+                    "{} uncompressed keys for {frames} frames of {nb} bones",
+                    sk.raw_keys
+                );
+                let mut keys = Vec::with_capacity(frames * nb);
+                for _ in 0..frames * nb {
+                    let q = r.f32x4()?;
+                    let t = [r.f32()?, r.f32()?, r.f32()?];
+                    r.skip(4)?;
+                    let sc = [r.u16()?, r.u16()?, r.u16()?].map(crate::bytes::f16_to_f32);
+                    r.skip(2)?;
+                    keys.push((q, t, sc));
+                }
+                Some(keys)
+            } else {
+                None
+            };
             pos = r.pos();
 
             ensure!(
@@ -567,8 +666,25 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
                 );
             }
 
+            if let Some(keys) = &raw {
+                // A channel is kept when some key leaves the initial pose
+                let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+                for (i, t) in tracks.iter_mut().enumerate() {
+                    let bone = |f: usize| &keys[f * nb + i];
+                    if (0..frames).any(|f| !near(&bone(f).0, &t.initial_rotation)) {
+                        t.rotation = Some((0..frames).map(|f| bone(f).0).collect());
+                    }
+                    if (0..frames).any(|f| !near(&bone(f).1, &t.initial_translation)) {
+                        t.translation = Some((0..frames).map(|f| bone(f).1).collect());
+                    }
+                    if (0..frames).any(|f| !near(&bone(f).2, &[1.0; 3])) {
+                        t.scale = Some((0..frames).map(|f| bone(f).2).collect());
+                    }
+                }
+            }
             // The offsets must describe exactly the bytes the flags call for
             let stride = a.frame_stride as usize;
+            if raw.is_none() {
             for (i, t) in tracks.iter().enumerate() {
                 ensure!(
                     t.flags
@@ -576,20 +692,22 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
                             | flag::ROTATION
                             | flag::TRANSLATION_X
                             | flag::SCALE
-                            | flag::STATIC)
+                            | flag::STATIC
+                            | flag::CUT
+                            | flag::TRANSLATION_F32)
                         == 0,
                     "unsupported channel flags {} on {}",
                     t.flags,
                     sk.bones[i].name
                 );
                 ensure!(
-                    t.flags & flag::TRANSLATION == 0 || t.flags & flag::TRANSLATION_X == 0,
+                    (t.flags & (flag::TRANSLATION | flag::TRANSLATION_X | flag::TRANSLATION_F32)).count_ones() <= 1,
                     "bone {} has two translation channels",
                     sk.bones[i].name
                 );
                 let next = offsets.get(i + 1).copied().unwrap_or(stride);
                 ensure!(
-                    next.checked_sub(offsets[i]) == Some(channel_size(t.flags)),
+                    next.checked_sub(offsets[i]) == Some(channel_size(t.flags, sk.enhanced)),
                     "channel layout of {} (flags {}, offsets {}..{}) does not match",
                     sk.bones[i].name,
                     t.flags,
@@ -609,7 +727,7 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
             // A clip without frames has nothing to animate whatever the flags say: its tracks stay
             // at the initial pose (an empty key list would be an empty accessor and has no first key)
             for t in tracks.iter_mut().filter(|_| frames > 0) {
-                if t.flags & (flag::TRANSLATION | flag::TRANSLATION_X) != 0 {
+                if t.flags & (flag::TRANSLATION | flag::TRANSLATION_X | flag::TRANSLATION_F32) != 0 {
                     t.translation = Some(Vec::with_capacity(frames));
                 }
                 if t.flags & flag::ROTATION != 0 {
@@ -619,12 +737,34 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
                     t.scale = Some(Vec::with_capacity(frames));
                 }
             }
+            // (frame, track) of keys that start a cut
+            let mut cuts = Vec::new();
             for f in 0..frames {
                 let base = frame_offset + f * stride;
                 let frame = &frame_data[base..base + stride];
-                for (t, &off) in tracks.iter_mut().zip(&offsets) {
+                for (i, (t, &off)) in tracks.iter_mut().zip(&offsets).enumerate() {
                     let mut fr = Reader::at(frame, off)?;
-                    if t.flags & flag::TRANSLATION != 0 {
+                    if t.flags & flag::CUT != 0 {
+                        let cut = fr.u8()?;
+                        ensure!(cut <= 1, "cut byte {cut} of {}", sk.bones[i].name);
+                        if cut == 1 && f > 0 {
+                            cuts.push((f, i));
+                        }
+                    }
+                    if t.flags & flag::TRANSLATION_F32 != 0 {
+                        let v = [fr.f32()?, fr.f32()?, fr.f32()?];
+                        t.translation.as_mut().unwrap().push(v);
+                    }
+                    if t.flags & flag::TRANSLATION != 0 && sk.enhanced {
+                        let v = u64::from_le_bytes(fr.bytes(8)?.try_into().unwrap());
+                        let (scale, offset) = bone_scales[i];
+                        t.translation
+                            .as_mut()
+                            .unwrap()
+                            .push(std::array::from_fn(|k| {
+                                offset[k] + ((v >> (21 * k)) & 0x1f_ffff) as f32 * scale[k]
+                            }));
+                    } else if t.flags & flag::TRANSLATION != 0 {
                         let v = [fr.i16()?, fr.i16()?, fr.i16()?];
                         t.translation
                             .as_mut()
@@ -653,6 +793,11 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
                     }
                 }
             }
+            insert_cuts(&mut time_scale, &mut tracks, &cuts);
+            }
+            if sk.streamed {
+                pos += nb * 40; // end pose
+            }
             out.push(Animation {
                 path: path.to_string(),
                 skeleton: sk.name.clone(),
@@ -675,10 +820,62 @@ pub fn decode(path: &str, header: &[u8], body: &[u8]) -> Result<Vec<Animation>> 
     Ok(out)
 }
 
+/// glTF interpolates between every two keys, so a cut at key `f` gets one more key just before
+/// it: the previous key's value on the tracks that cut, the blended value on the others.
+/// The frame data of a streamed clip: the resident frames, then each `F.` chunk (as many frames
+/// as the resident part) without its first frame, a copy of the frame before it.
+fn join_stream(resident: &[u8], stream: &[u8], stride: usize) -> Result<Vec<u8>> {
+    ensure!(!stream.is_empty(), "streamed clip without its F.Misc part");
+    ensure!(stride > 0 && resident.len().is_multiple_of(stride) && !resident.is_empty(), "bad resident frames");
+    let mut out = resident.to_vec();
+    for chunk in stream.chunks(resident.len()) {
+        ensure!(chunk.len() % stride == 0 && chunk.len() > stride, "partial stream chunk");
+        out.extend_from_slice(&chunk[stride..]);
+    }
+    Ok(out)
+}
+
+fn insert_cuts(times: &mut Vec<f32>, tracks: &mut [BoneTrack], cuts: &[(usize, usize)]) {
+    let mut frames: Vec<usize> = cuts.iter().map(|c| c.0).collect();
+    frames.sort_unstable();
+    frames.dedup();
+    for &f in frames.iter().rev() {
+        let (t0, t1) = (times[f - 1], times[f]);
+        let t = t1 - ((t1 - t0) * 0.01).min(1e-4);
+        let w = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 };
+        times.insert(f, t);
+        for (i, tr) in tracks.iter_mut().enumerate() {
+            let cut = cuts.contains(&(f, i));
+            let mix = |a: &[f32], b: &[f32]| -> Vec<f32> {
+                a.iter().zip(b).map(|(x, y)| if cut { *x } else { x + (y - x) * w }).collect()
+            };
+            if let Some(v) = tr.translation.as_mut() {
+                let m = mix(&v[f - 1], &v[f]);
+                v.insert(f, [m[0], m[1], m[2]]);
+            }
+            if let Some(v) = tr.scale.as_mut() {
+                let m = mix(&v[f - 1], &v[f]);
+                v.insert(f, [m[0], m[1], m[2]]);
+            }
+            if let Some(v) = tr.rotation.as_mut() {
+                let (a, mut b) = (v[f - 1], v[f]);
+                if a.iter().zip(&b).map(|(x, y)| x * y).sum::<f32>() < 0.0 {
+                    b = b.map(|x| -x);
+                }
+                let m = mix(&a, &b);
+                let n = m.iter().map(|x| x * x).sum::<f32>().sqrt().max(f32::EPSILON);
+                v.insert(f, [m[0] / n, m[1] / n, m[2] / n, m[3] / n]);
+            }
+        }
+    }
+}
+
 /// `H.Misc` and `B.Misc`, opened to read animations one entry at a time.
 pub struct AnimationPackages {
     head: Package,
     body: Package,
+    /// `F.Misc`, for the frames of streamed clips.
+    stream: Option<Package>,
 }
 
 impl AnimationPackages {
@@ -690,6 +887,7 @@ impl AnimationPackages {
         Ok(AnimationPackages {
             head: open("H.Misc")?,
             body: open("B.Misc")?,
+            stream: Package::open_in(dir, "F.Misc")?,
         })
     }
 
@@ -697,6 +895,9 @@ impl AnimationPackages {
     pub fn set_nocache(&self) {
         self.head.set_nocache();
         self.body.set_nocache();
+        if let Some(s) = &self.stream {
+            s.set_nocache();
+        }
     }
 
     /// Every `H.Misc` entry, in the order of the table of contents, superseded duplicates included
@@ -743,7 +944,12 @@ impl AnimationPackages {
             .body
             .read_path(path)?
             .with_context(|| format!("{path} has no B.Misc part"))?;
-        decode(path, header, &body).with_context(|| path.to_string())
+        let streamed = AnimHeader::parse(header).is_ok_and(|h| h.skeletons.iter().any(|s| s.streamed));
+        let stream = match (&mut self.stream, streamed) {
+            (Some(f), true) => f.read_path(path)?.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        decode_streamed(path, header, &body, &stream).with_context(|| path.to_string())
     }
 
     /// Decodes every clip of the animation at `path`.
@@ -1035,5 +1241,25 @@ mod tests {
         // Not an animation
         let other = crate::header::tests::build(&[], "", 102);
         assert!(AnimHeader::parse(&other).is_err());
+    }
+
+    #[test]
+    fn cut_keys_hold_until_the_cut() {
+        let track = |v: [f32; 3]| BoneTrack {
+            flags: 0,
+            initial_rotation: [0.0, 0.0, 0.0, 1.0],
+            initial_translation: [0.0; 3],
+            translation: Some(vec![[0.0; 3], v]),
+            rotation: None,
+            scale: None,
+        };
+        let mut times = vec![0.0, 1.0];
+        let mut tracks = [track([10.0; 3]), track([10.0; 3])];
+        insert_cuts(&mut times, &mut tracks, &[(1, 0)]);
+        assert_eq!(times.len(), 3);
+        assert!(times[1] < 1.0 && times[1] > 0.99);
+        // The cut track holds its old value up to the cut, the other keeps blending
+        assert_eq!(tracks[0].translation.as_ref().unwrap()[1], [0.0; 3]);
+        assert!(tracks[1].translation.as_ref().unwrap()[1][0] > 9.9);
     }
 }
