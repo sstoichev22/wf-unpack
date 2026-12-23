@@ -17,7 +17,7 @@ use crate::level::{punctual_light, InstanceRole, LevelDescription, Transform};
 use crate::lightmap::LightmapPage;
 use crate::material::{folder, output_stem, resolve_path};
 use crate::model::{Model, ModelHeader};
-use crate::pbr::{shrink, MaterialBaker};
+use crate::pbr::{layer_triangles, shrink, LayerVertex, MaterialBaker};
 use crate::physx::{read_shapes, Collider, Shape};
 use crate::probe::{radiance_hdr, Probe};
 use crate::scene;
@@ -86,22 +86,55 @@ struct Materials<'a> {
     out_dir: &'a Path,
     opts: &'a ExportOptions,
     cache: HashMap<String, usize>,
+    layered: HashMap<String, bool>,
 }
 
 impl Materials<'_> {
-    /// The glTF material for a resolved material path.
-    fn get(&mut self, w: &mut LevelWriter, path: &str, report: &mut ExportReport) -> usize {
-        if let Some(&i) = self.cache.get(path) {
+    /// Whether a material blends tileable layers (LAYERS=X2/X3), so its bake needs the model's UVs.
+    fn is_layered(&mut self, path: &str) -> bool {
+        let Some(baker) = &mut self.baker else { return false };
+        *self
+            .layered
+            .entry(path.to_string())
+            .or_insert_with(|| baker.plan(path, path).is_ok_and(|p| p.layers.is_some()))
+    }
+
+    /// The glTF material for a resolved material path; `layer` (model index and its geometry
+    /// filtered to the slots using `path`) bakes a layered material's blend over that model's UV1.
+    fn get(
+        &mut self,
+        w: &mut LevelWriter,
+        path: &str,
+        layer: Option<(usize, Vec<[LayerVertex; 3]>)>,
+        report: &mut ExportReport,
+    ) -> usize {
+        // shortcut: one layered bake per (material, model), whichever slots the first instance uses
+        let key = match &layer {
+            Some((m, _)) => format!("{path}#{m}"),
+            None => path.to_string(),
+        };
+        if let Some(&i) = self.cache.get(&key) {
             return i;
         }
         let short = path.rsplit('/').next().unwrap_or(path).to_string();
         let mut mat = GltfMaterial::named(short);
         if let Some(baker) = &mut self.baker {
             match baker.plan(path, path).and_then(|plan| {
-                let baked = baker.bake(&plan)?;
-                Ok((plan, baked))
+                let mut baked = baker.bake(&plan)?;
+                let mut layered = false;
+                if let Some((_, tris)) = &layer {
+                    if let Some(b) = baker.bake_layers(&plan, tris, self.opts.max_texture.unwrap_or(4096))? {
+                        (baked.base_color, baked.metallic_roughness, baked.normal) =
+                            (Some(b.base_color), Some(b.metallic_roughness), b.normal);
+                        (baked.base_color_factor, baked.metallic_factor, baked.roughness_factor) =
+                            ([1.0; 4], 1.0, 1.0);
+                        layered = true;
+                    }
+                }
+                Ok((layered, baked))
             }) {
-                Ok((_, baked)) => {
+                Ok((layered, baked)) => {
+                    mat.layered = layered;
                     let n = self.cache.len();
                     for (slot, suffix, img) in [
                         (Slot::BaseColor, "base", &baked.base_color),
@@ -141,7 +174,7 @@ impl Materials<'_> {
             }
         }
         let i = w.add_material(&mat);
-        self.cache.insert(path.to_string(), i);
+        self.cache.insert(key, i);
         report.materials += 1;
         i
     }
@@ -167,6 +200,8 @@ struct Stored {
     materials: Vec<String>,
     triangles: u64,
     slots: usize,
+    /// The prepared geometry, kept only when a layered material needs it for its bake.
+    scene: Option<scene::Scene>,
 }
 
 /// A lightmap page written next to the glTF.
@@ -414,6 +449,7 @@ pub fn export_level(
         out_dir,
         opts,
         cache: HashMap::new(),
+        layered: HashMap::new(),
     };
 
     // Models, one at a time; only those some placed instance uses
@@ -447,15 +483,19 @@ pub fn export_level(
                     .materials()
                     .iter()
                     .map(|n| resolve_path(folder(path), n))
-                    .collect();
+                    .collect::<Vec<String>>();
+                let triangles = prepared.triangles() as u64;
+                let overrides = d.instances.iter().filter(|i| i.model == m).flat_map(|i| &i.materials);
+                let layered = mats.iter().chain(overrides).any(|p| !p.is_empty() && materials.is_layered(p));
                 stored.push(Some(Stored {
                     handle,
                     materials: mats,
-                    triangles: prepared.triangles() as u64,
+                    triangles,
                     slots: model.header.meshes.len(),
+                    scene: layered.then_some(prepared),
                 }));
                 report.models_written += 1;
-                report.triangles_stored += prepared.triangles() as u64;
+                report.triangles_stored += triangles;
             }
             Ok(_) => {
                 report.no_geometry.push(path.clone());
@@ -519,7 +559,12 @@ pub fn export_level(
                 let ids: Vec<Option<usize>> = key
                     .1
                     .iter()
-                    .map(|p| (!p.is_empty()).then(|| materials.get(&mut w, p, &mut report)))
+                    .map(|p| {
+                        let layer = s.scene.as_ref().filter(|_| materials.is_layered(p)).map(|g| {
+                            (inst.model, layer_triangles(g, |slot| key.1.get(slot) == Some(p)))
+                        });
+                        (!p.is_empty()).then(|| materials.get(&mut w, p, layer, &mut report))
+                    })
                     .collect();
                 let m = w.add_mesh(short_name(&d.models[inst.model]), &s.handle, &ids);
                 mesh_of.insert(key, m);

@@ -194,6 +194,73 @@ pub struct Layers {
     pub blending: [f32; 3],
     /// `PS:HeightMapsInverted`.
     pub inverted: [f32; 3],
+    /// DETAILING=TINT_CHANNELS / TINT_MASK_PER_LAYER.
+    pub tints: Option<LayerTints>,
+    /// GRADIENT_TINTS=GT_BLUE_HEIGHT.
+    pub gradient: Option<GradientTint>,
+}
+
+/// Per-layer tints of TerrainPBRFillDeferred, lerped across the layers like their maps and
+/// multiplied (rgb doubled, 0.5 = unchanged) into the blended albedo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerTints {
+    /// Per layer (red, green, blue) four colours. TINT_MASK_PER_LAYER (cb53-64,
+    /// `PS:TintColor<Layer>0-3`) picks them by the layer pack map's alpha in its four UV quadrants;
+    /// TINT_CHANNELS (cb11-13, `PS:TintColor0-2`, one per layer) uses colour 0 alone.
+    pub colors: [[[f32; 4]; 4]; 3],
+    pub quadrants: bool,
+    /// TINT_CHANNELS X3 starts from `PS:TintColor3` (cb14) and lerps to the red tint by vertex R.
+    pub black: [f32; 4],
+    /// The tint's alpha multiplies roughness (cb109 bit 0; taken from TINT_MASK_AFFECTS_SPECULAR).
+    pub roughness: bool,
+}
+
+/// GT_BLUE_HEIGHT: the blue layer's height map, sampled at UV0 x `PS:TintGradientUvScales`,
+/// picks between `PS:GradientTintColor0-3` (cb89-92); the albedo is scaled by
+/// `1 + strength * (2 * tint - 1)` with `PS:TintGradientChannelStrength` (cb99) lerped per layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientTint {
+    pub height: Option<String>,
+    pub colors: [[f32; 4]; 4],
+    pub uv_scale: [f32; 2],
+    pub strength: [f32; 3],
+}
+
+/// The [`LayerTints`] of a material, if its DETAILING has them.
+fn layer_tints(m: &Material) -> Option<LayerTints> {
+    const LAYER: [&str; 3] = ["Red", "Green", "Blue"];
+    const NEUTRAL: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
+    let c = |k: String| m.color(&k).unwrap_or(NEUTRAL);
+    let quadrants = match m.get("DETAILING") {
+        Some("TINT_CHANNELS") => false,
+        Some("TINT_MASK_PER_LAYER") => true,
+        _ => return None,
+    };
+    let colors = std::array::from_fn(|k| {
+        std::array::from_fn(|i| match (quadrants, i) {
+            (true, _) => c(format!("PS:TintColor{}{i}", LAYER[k])),
+            (false, 0) => c(format!("PS:TintColor{k}")),
+            _ => NEUTRAL,
+        })
+    });
+    let black = if quadrants { NEUTRAL } else { c("PS:TintColor3".into()) };
+    Some(LayerTints { colors, quadrants, black, roughness: m.flag("TINT_MASK_AFFECTS_SPECULAR") })
+}
+
+/// The [`GradientTint`] of a material with GRADIENT_TINTS=GT_BLUE_HEIGHT.
+fn gradient_tint(m: &Material, height: Option<String>) -> Option<GradientTint> {
+    (m.get("GRADIENT_TINTS") == Some("GT_BLUE_HEIGHT")).then(|| {
+        let uv = m.get("PS:TintGradientUvScales").and_then(parse_floats).unwrap_or_default();
+        let s = m.color("PS:TintGradientChannelStrength").unwrap_or([1.0; 4]);
+        GradientTint {
+            height,
+            colors: std::array::from_fn(|i| {
+                m.color(&format!("PS:GradientTintColor{i}")).unwrap_or([0.5, 0.5, 0.5, 1.0])
+            }),
+            uv_scale: [uv.first().copied().unwrap_or(1.0), uv.get(1).or(uv.first()).copied().unwrap_or(1.0)],
+            strength: [s[0], s[1], s[2]],
+        }
+    })
 }
 
 /// CharacterFillDeferred LAYERS=X4: four tileable materials (black, red, green, blue) blended by the
@@ -369,6 +436,8 @@ impl Plan {
                         m.float(&format!("PS:BlendingConstant{}", k + 1)).unwrap_or(0.5)
                     }),
                     inverted: [inverted[0], inverted[1], inverted[2]],
+                    tints: layer_tints(m),
+                    gradient: gradient_tint(m, slot(2, "HeightMap")),
                 };
                 (l.diffuse.iter().chain(&l.pack).any(Option::is_some)).then_some(l)
             })
@@ -384,9 +453,6 @@ impl Plan {
                     unsupported.push("layer blending (first layer only)".into());
                 }
             }
-        }
-        if layers.is_some() && m.get("GRADIENT_TINTS").is_some_and(|g| g != "NONE") {
-            unsupported.push("gradient tints".into());
         }
         // Environment fallback (rock / structural / blend shaders): first usable colour texture we know the layout of.
         // shortcut: ignores tiling scale and layer blending, so tileable detail maps show at 1x; fine for previews.
@@ -510,6 +576,8 @@ impl Plan {
                 tint
             }
             Some("VERTEX_TINT_STACK" | "VERTEX_ALPHA_TINT_STACK") => None,
+            // Baked with the layers (see LayerTints)
+            Some("TINT_CHANNELS" | "TINT_MASK_PER_LAYER") if layers.as_ref().is_some_and(|l| l.tints.is_some()) => None,
             Some(mode @ ("TINT_COLOR" | "TINT_COLOR_BLEND")) => {
                 if mode == "TINT_COLOR_BLEND" {
                     unsupported.push("DETAILING=TINT_COLOR_BLEND (blend part)".into());

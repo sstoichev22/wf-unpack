@@ -85,8 +85,8 @@ impl MaterialBaker {
         bake(plan, &mut self.textures)
     }
 
-    pub fn bake_layers(&mut self, plan: &Plan, triangles: &[[LayerVertex; 3]]) -> Result<Option<LayerBake>> {
-        bake_layers(plan, &mut self.textures, triangles)
+    pub fn bake_layers(&mut self, plan: &Plan, triangles: &[[LayerVertex; 3]], max: u32) -> Result<Option<LayerBake>> {
+        bake_layers(plan, &mut self.textures, triangles, max)
     }
 }
 
@@ -123,12 +123,48 @@ pub fn layer_weight(v: f32, height: Option<f32>, blending: f32) -> f32 {
     }
 }
 
-/// Bakes a LAYERS=X3 material (three tileable layers blended by vertex colour) into UV1 space,
+/// TerrainPBRFillDeferred's tint chain (per-layer quadrant tints and gradient tints): from neutral
+/// (0.5 grey, alpha 1) towards each colour by its mask in turn, `t = lerp(t, c[i], m[i])`.
+pub fn tint_chain(colors: &[[f32; 4]; 4], m: [f32; 4]) -> [f32; 4] {
+    let mut t = [0.5, 0.5, 0.5, 1.0];
+    for (c, m) in colors.iter().zip(m) {
+        for j in 0..4 {
+            t[j] += (c[j] - t[j]) * m;
+        }
+    }
+    t
+}
+
+/// GT_BLUE_HEIGHT masks for [`tint_chain`] from the blue height `h`: `saturate(4h - i)`.
+pub fn gradient_masks(h: f32) -> [f32; 4] {
+    [0.0, 1.0, 2.0, 3.0].map(|i| (4.0 * h - i).clamp(0.0, 1.0))
+}
+
+/// The triangles of `scene`'s primitives whose model mesh passes `keep`, for [`bake_layers`].
+pub fn layer_triangles(scene: &crate::scene::Scene, keep: impl Fn(usize) -> bool) -> Vec<[LayerVertex; 3]> {
+    let corner = |i: u32| {
+        let i = i as usize;
+        LayerVertex {
+            uv0: scene.uv0.get(i).copied().unwrap_or_default(),
+            uv1: scene.uv1.get(i).copied().unwrap_or_default(),
+            color: scene.colors.get(i).copied().unwrap_or_default(),
+        }
+    };
+    scene
+        .primitives
+        .iter()
+        .filter(|p| keep(p.mesh))
+        .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
+        .collect()
+}
+
+/// Bakes a LAYERS=X2/X3 material (tileable layers blended by vertex colour) into UV1 space,
 /// rasterising the triangles that use it. None when the triangles cover no UV1 area.
 pub fn bake_layers(
     plan: &Plan,
     packages: &mut TexturePackages,
     triangles: &[[LayerVertex; 3]],
+    max: u32,
 ) -> Result<Option<LayerBake>> {
     let Some(l) = &plan.layers else {
         return Ok(None);
@@ -141,6 +177,13 @@ pub fn bake_layers(
     for (k, m) in maps.iter_mut().enumerate() {
         *m = [load(&l.diffuse[k])?, load(&l.pack[k])?, load(&l.normal[k])?, load(&l.height[k])?];
     }
+    let gradient = match &l.gradient {
+        Some(g) => load(&g.height)?.map(|h| (g, h)),
+        None => None,
+    };
+    // The lowest layer with maps is the base (X2: green, X3: red), the others blend over it
+    let first = (0..3).find(|&k| maps[k][0].is_some() || maps[k][1].is_some());
+    let double = |t: [f32; 4]| [t[0] * 2.0, t[1] * 2.0, t[2] * 2.0, t[3]];
     let area = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
         ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0
     };
@@ -153,7 +196,7 @@ pub fn bake_layers(
     let tex = maps.iter().flatten().flatten().map(|i| i.width.max(i.height)).max().unwrap_or(512) as f32;
     let tiling = l.uv_scale.iter().flatten().fold(1.0f32, |a, &b| a.max(b.abs()));
     let size = ((a0 / a1).sqrt() * tex * tiling).clamp(256.0, 4096.0) as u32;
-    let size = size.next_power_of_two().min(4096);
+    let size = size.next_power_of_two().min(max.clamp(1, 4096));
     let n = size as usize * size as usize;
     let mut base = vec![[0.0f32; 3]; n];
     let mut mr = vec![[0.0f32; 2]; n];
@@ -179,8 +222,10 @@ pub fn bake_layers(
                 }
                 let lerp = |f: &dyn Fn(&LayerVertex) -> f32| b0 * f(&t[0]) + b1 * f(&t[1]) + b2 * f(&t[2]);
                 let uv = [lerp(&|v| v.uv0[0]), lerp(&|v| v.uv0[1])];
-                let weights = [1.0, lerp(&|v| f32::from(v.color[1]) / 255.0), lerp(&|v| f32::from(v.color[2]) / 255.0)];
+                let weights = [lerp(&|v| f32::from(v.color[0]) / 255.0), lerp(&|v| f32::from(v.color[1]) / 255.0), lerp(&|v| f32::from(v.color[2]) / 255.0)];
                 let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, 0.5], [0.0f32; 2]);
+                let mut tint = l.tints.as_ref().map_or([1.0; 4], |t| double(t.black));
+                let mut strength = 0.0f32;
                 for k in 0..3 {
                     let [diffuse, pack, normal, height] = &maps[k];
                     if diffuse.is_none() && pack.is_none() {
@@ -188,7 +233,7 @@ pub fn bake_layers(
                     }
                     let (u, v) = (uv[0] * l.uv_scale[k][0], uv[1] * l.uv_scale[k][1]);
                     let h = height.as_ref().map(|i| (l.inverted[k] - f32::from(sample_wrap(i, u, v)[0]) / 255.0).abs());
-                    let w = if k == 0 { 1.0 } else { layer_weight(weights[k], h, l.blending[k]) };
+                    let w = if Some(k) == first { 1.0 } else { layer_weight(weights[k], h, l.blending[k]) };
                     if w <= 0.0 {
                         continue;
                     }
@@ -214,8 +259,39 @@ pub fn bake_layers(
                     }
                     m[0] += (metal - m[0]) * w;
                     m[1] += (rough - m[1]) * w;
+                    if let Some(lt) = &l.tints {
+                        let masks = match pack {
+                            // The four tint masks sit in the pack alpha's UV quadrants
+                            Some(i) if lt.quadrants => [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)].map(|(ox, oy)| {
+                                f32::from(sample_wrap(i, u.rem_euclid(1.0) * 0.5 + ox, v.rem_euclid(1.0) * 0.5 + oy)[3]) / 255.0
+                            }),
+                            _ if lt.quadrants => [0.0; 4],
+                            _ => [1.0, 0.0, 0.0, 0.0],
+                        };
+                        // TINT_CHANNELS X3 lerps cb14 -> red tint by vertex R; maps keep red at full weight
+                        let wt = if !lt.quadrants && k == 0 { weights[0] } else { w };
+                        let tk = double(tint_chain(&lt.colors[k], masks));
+                        for j in 0..4 {
+                            tint[j] += (tk[j] - tint[j]) * wt;
+                        }
+                    }
+                    if let Some((g, _)) = gradient {
+                        strength += (g.strength[k] - strength) * w;
+                    }
                     nn[0] += (nk[0] - nn[0]) * w;
                     nn[1] += (nk[1] - nn[1]) * w;
+                }
+                c = [0, 1, 2].map(|j| c[j] * tint[j]);
+                m[1] = m[1].max(0.04);
+                if l.tints.as_ref().is_some_and(|t| t.roughness) {
+                    m[1] = (m[1] * tint[3]).clamp(0.0, 1.0);
+                }
+                if let Some((g, hm)) = &gradient {
+                    // shortcut: the pivot and mesh-scale terms of the gradient UV are per instance, left out
+                    let h = f32::from(sample_wrap(hm, uv[0] * g.uv_scale[0], uv[1] * g.uv_scale[1])[0]) / 255.0;
+                    let gt = tint_chain(&g.colors, gradient_masks(h));
+                    c = [0, 1, 2].map(|j| c[j] * (1.0 + strength * (2.0 * gt[j] - 1.0)).max(0.0));
+                    m[1] = (m[1] * gt[3]).clamp(0.0, 1.0);
                 }
                 let i = y as usize * size as usize + x as usize;
                 (base[i], mr[i], nrm[i], covered[i]) = (c, m, nn, true);
@@ -835,6 +911,21 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tint_chain_lerps_each_mask() {
+        let c = [[1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4]];
+        assert_eq!(tint_chain(&c, [0.0; 4]), [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(tint_chain(&c, [1.0, 0.0, 0.0, 0.0]), [1.0, 0.0, 0.0, 0.5]);
+        assert_eq!(tint_chain(&c, [1.0, 0.5, 0.0, 0.0]), [0.5, 0.5, 0.0, 0.25]);
+    }
+
+    #[test]
+    fn gradient_masks_quarter_steps() {
+        assert_eq!(gradient_masks(0.0), [0.0; 4]);
+        assert_eq!(gradient_masks(0.375), [1.0, 0.5, 0.0, 0.0]);
+        assert_eq!(gradient_masks(1.0), [1.0; 4]);
+    }
 
     /// A folder with `H.Texture` and `B.Texture` holding 4x4 BGRA textures at the root.
     fn texture_install(name: &str, textures: &[(&str, [u8; 64])]) -> std::path::PathBuf {
