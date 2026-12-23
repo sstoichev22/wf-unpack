@@ -1080,6 +1080,11 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages, cache: &mut TextureCach
                             layered_tint(mask_at(mask, *layout, x, y, w, h), *base, colors)
                         });
                     let mut c_lin = [0, 1, 2].map(|k| a_lin[k] * t[k]);
+                    if let (Some(([su, sv], k)), Some(i)) = (plan.detail_diffuse, albedo.as_deref()) {
+                        let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                        let d = 2.0 * f32::from(sample_wrap(i, u * su, v * sv)[3]) / 255.0 * k;
+                        c_lin = c_lin.map(|c| c * d);
+                    }
                     let mut alpha = 255;
                     if let (Some(_), Source::Rgb(_), Some(i)) = (plan.alpha_cutoff, &plan.albedo, albedo.as_deref()) {
                         // AlphaTest: the shader discards where DiffuseMap alpha < AlphaTestValue (PBRFill 1020AC0811)
@@ -1359,7 +1364,8 @@ fn bake_pbr_detail(plan: &Plan, d: &PbrDetail, loader: &mut Loader) -> Result<(I
             let q = mask_at(&pack, MaskLayout::PackAlphaQuadrants, x, y, w, h);
             let t = layered_tint(q, base, &tints);
             let wm = dmask.as_ref().map_or(q, |i| i.sample(x, y, w, h)).map(f);
-            let (un, wt) = ((1.0 - wm[0]).clamp(0.0, 1.0), [wm[1], wm[2], wm[3]]);
+            let (un, mut wt) = ((1.0 - wm[0]).clamp(0.0, 1.0), [wm[1], wm[2], wm[3]]);
+            wt[d.layers.saturating_sub(1).min(3)..].fill(0.0);
             let l: [[f32; 3]; 4] = std::array::from_fn(|k| {
                 lnorm[k].as_ref().map_or([0.0, 0.0, 1.0], |i| {
                     let [su, sv] = d.uv_scale[k];
@@ -1711,6 +1717,7 @@ mod tests {
             emissive_atten: 8.0,
             unsupported: Vec::new(),
             hair_tint: None,
+            detail_diffuse: None,
             arch: None,
             blend: None,
             rock: None,
@@ -1974,6 +1981,7 @@ mod tests {
             normal_strength: [1.0; 4],
             cavity: [[1.0; 4], [0.5; 4], [1.0; 4]],
             metal: true,
+            layers: 4,
         };
         // Metal: tint × lerp(1, cavity, AO strength) × grey; roughness × lerp(mult, 1, cavity)
         let (c, m, r) = detail_texel(&d, [1.0, 0.5, 0.0], [0.7, 0.8, 0.6], None, 0.5, 0.0, [0.0; 3]);
