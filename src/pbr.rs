@@ -763,6 +763,7 @@ mod tests {
             emissive_atten: 8.0,
             unsupported: Vec::new(),
             hair_tint: None,
+            arch: None,
             vertex_tints: None,
             layers: None,
         };

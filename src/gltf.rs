@@ -38,6 +38,8 @@ pub struct Material {
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
     pub layered: bool,
+    /// With `layered`: the emissive map is baked over UV1 too.
+    pub uv1_emissive: bool,
 }
 
 impl Material {
@@ -53,6 +55,7 @@ impl Material {
             alpha_mask: false,
             vertex_tints: None,
             layered: false,
+            uv1_emissive: false,
         }
     }
 }
@@ -225,7 +228,7 @@ pub fn write_animated(
         }
         for (slot, file) in &m.images {
             let mut tex = json!({"index": image_index(file)});
-            if m.layered && !matches!(slot, Slot::Emissive) {
+            if m.layered && (m.uv1_emissive || !matches!(slot, Slot::Emissive)) {
                 tex["texCoord"] = json!(1);
             }
             match slot {
@@ -471,7 +474,7 @@ impl LevelWriter {
         }
         for (slot, file) in &m.images {
             let mut tex = json!({"index": self.image_index(file)});
-            if m.layered && !matches!(slot, Slot::Emissive) {
+            if m.layered && (m.uv1_emissive || !matches!(slot, Slot::Emissive)) {
                 tex["texCoord"] = json!(1);
             }
             match slot {

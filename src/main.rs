@@ -1065,6 +1065,49 @@ fn auto_materials(
                 None => eprintln!("material {}: no UV1 area; first layer only", plan.name),
             }
         }
+        if let Some(arch) = &plan.arch {
+            // Vertex tint stacks mix UV0, UV1 and per-vertex layers: bake them over UV1 (unique on these meshes)
+            let g = geometry;
+            let corner = |i: u32| {
+                let i = i as usize;
+                pbr::LayerVertex {
+                    uv0: g.uv0.get(i).copied().unwrap_or_default(),
+                    uv1: g.uv1.get(i).copied().unwrap_or_default(),
+                    color: g.colors.get(i).copied().unwrap_or_default(),
+                }
+            };
+            let triangles: Vec<[pbr::LayerVertex; 3]> = g
+                .primitives
+                .iter()
+                .filter(|p| resolved.get(p.mesh) == Some(path))
+                .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
+                .collect();
+            match wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)? {
+                Some(b) => {
+                    let stem = &stems[path.as_str()];
+                    mat.images.clear();
+                    for (slot, suffix, img) in [
+                        (gltf::Slot::BaseColor, "base", Some(&b.base_color)),
+                        (gltf::Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
+                        (gltf::Slot::Normal, "normal", Some(&b.normal)),
+                        (gltf::Slot::Emissive, "emissive", b.emissive.as_ref()),
+                    ] {
+                        if let Some(img) = img {
+                            let file = format!("{stem}_{suffix}.png");
+                            fs::write(out.join(&file), img.to_png()?)?;
+                            mat.images.push((slot, file));
+                        }
+                    }
+                    (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
+                    (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], plan.emissive_atten);
+                    // The tint is in the bake; COLOR_0 would apply it twice
+                    mat.vertex_tints = None;
+                    (mat.layered, mat.uv1_emissive) = (true, true);
+                    eprintln!("material {}: vertex tint stack baked over UV1", plan.name);
+                }
+                None => eprintln!("material {}: no UV1 area; vertex tint stack not baked", plan.name),
+            }
+        }
         done.insert(path, mat.clone());
         result.push(mat);
     }

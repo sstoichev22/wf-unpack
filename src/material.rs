@@ -255,6 +255,8 @@ pub struct Plan {
     /// LAYERS=X3 blending, baked over the second UV set when the mesh has one; `albedo` and
     /// `normal` then hold the red layer alone, for previews without geometry.
     pub layers: Option<Layers>,
+    /// ArchitecturalFillDeferred vertex tint stacks, baked over UV1 (see [`crate::envbake`]).
+    pub arch: Option<crate::envbake::Arch>,
 }
 
 impl Plan {
@@ -501,7 +503,12 @@ impl Plan {
                     .unwrap_or([1.0; 4]);
                 (t, single, [color[0], color[1], color[2]])
             });
+        let arch = crate::envbake::Arch::from_material(m);
+        if arch.is_some() {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
         Plan {
+            arch,
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             vertex_tints,
             layers,
