@@ -36,6 +36,8 @@ pub struct Material {
     pub emissive_strength: f32,
     /// alphaMode MASK (cutoff 0.5, double-sided), for hair and fur cards.
     pub alpha_mask: bool,
+    /// alphaMode BLEND (double-sided): effect surfaces whose base colour alpha is coverage.
+    pub alpha_blend: bool,
     /// Tint-stack materials: the per-vertex tints, written as COLOR_0.
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
@@ -57,6 +59,7 @@ impl Material {
             emissive_factor: [1.0; 3],
             emissive_strength: 1.0,
             alpha_mask: false,
+            alpha_blend: false,
             vertex_tints: None,
             layered: false,
             uv1_emissive: false,
@@ -241,6 +244,10 @@ pub fn write_animated(
         if m.alpha_mask {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(0.5);
+            mat["doubleSided"] = json!(true);
+        }
+        if m.alpha_blend {
+            mat["alphaMode"] = json!("BLEND");
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
@@ -491,6 +498,10 @@ impl LevelWriter {
         if m.alpha_mask {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(0.5);
+            mat["doubleSided"] = json!(true);
+        }
+        if m.alpha_blend {
+            mat["alphaMode"] = json!("BLEND");
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {

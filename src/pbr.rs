@@ -1210,6 +1210,7 @@ mod tests {
             arch: None,
             blend: None,
             rock: None,
+            fx: None,
             hair_details: None,
             eye_tint: None,
             vertex_tints: None,

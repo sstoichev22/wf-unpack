@@ -1038,6 +1038,9 @@ fn auto_materials(
         mat.emissive_strength = baked.emissive_strength;
         mat.alpha_mask = baked.alpha_mask;
         mat.vertex_tints = plan.vertex_tints.clone();
+        if let Some(fx) = &plan.fx {
+            apply_fx(&mut baker, fx, &mut mat, out, &stems[path.as_str()])?;
+        }
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
             let triangles = pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path));
@@ -1133,6 +1136,22 @@ fn auto_materials(
         result.push(mat);
     }
     Ok(result)
+}
+
+/// Unlit effect materials: replace the plain bake with the time-0 effect (black base colour whose
+/// alpha is coverage, the effect as emission).
+fn apply_fx(baker: &mut pbr::MaterialBaker, fx: &wf_unpack::fxbake::Fx, mat: &mut gltf::Material, out: &Path, stem: &str) -> Result<()> {
+    let Some(b) = wf_unpack::fxbake::bake_fx(fx, &mut baker.textures)? else { return Ok(()) };
+    let (base, emissive) = (format!("{stem}_base.png"), format!("{stem}_emissive.png"));
+    fs::write(out.join(&base), b.base_color.to_png()?)?;
+    fs::write(out.join(&emissive), b.emissive.to_png()?)?;
+    mat.images = vec![(gltf::Slot::BaseColor, base), (gltf::Slot::Emissive, emissive)];
+    mat.base_color_factor = [1.0; 4];
+    (mat.metallic_factor, mat.roughness_factor) = (0.0, 1.0);
+    (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], b.strength);
+    mat.alpha_blend = fx.blend != wf_unpack::fxbake::FxBlend::Opaque;
+    eprintln!("  effect baked at time 0 ({:?}, {:?})", fx.op, fx.blend);
+    Ok(())
 }
 
 /// One line describing where each input of a material comes from.

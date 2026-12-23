@@ -389,6 +389,8 @@ pub struct Plan {
     pub blend: Option<crate::envbake::Blend>,
     /// RockFillDeferred detail/extra-layer blends, baked over UV1.
     pub rock: Option<crate::envbake::Rock>,
+    /// Unlit effect materials (CombinerFXFill, SkyboxFill, Emissive.hlsl), baked at time 0.
+    pub fx: Option<crate::fxbake::Fx>,
     /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
     pub char_x4: Option<CharX4>,
     /// CharacterPBRDetailDeferred X3/X4 detailing; `tint` then holds the pack map's alpha quadrants.
@@ -720,13 +722,15 @@ impl Plan {
             unsupported.retain(|u| !u.ends_with("(blend part)"));
         }
         let rock = crate::envbake::Rock::from_material(m);
-        if rock.is_some() {
+        let fx = crate::fxbake::Fx::from_material(m);
+        if rock.is_some() || fx.is_some() {
             unsupported.retain(|u| !u.starts_with("environment layers"));
         }
         Plan {
             arch,
             blend,
             rock,
+            fx,
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),

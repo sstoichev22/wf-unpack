@@ -28,6 +28,7 @@ pub mod model;
 pub mod packages;
 pub mod palette;
 pub mod envbake;
+pub mod fxbake;
 pub mod pbr;
 pub mod physx;
 pub mod pipeline;

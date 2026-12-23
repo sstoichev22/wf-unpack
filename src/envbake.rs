@@ -145,7 +145,7 @@ pub struct EnvBake {
 }
 
 /// Bilinear sample at a wrapping UV, 0..1 per channel.
-fn sample(img: &Image, u: f32, v: f32) -> [f32; 4] {
+pub(crate) fn sample(img: &Image, u: f32, v: f32) -> [f32; 4] {
     let (w, h) = (img.width as i64, img.height as i64);
     let (x, y) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
