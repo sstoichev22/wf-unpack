@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use crate::cache::Package;
 use crate::header::CommonHeader;
-use crate::material::{self, CharX4, PbrDetail, MaskLayout, Material, Plan, Source};
+use crate::material::{self, CharX4, PbrDetail, MaskLayout, Material, Plan, Planet, Source};
 use crate::packages::{PackagesBin, TextReader};
 use crate::texture::{Texture, TexturePackages};
 
@@ -335,6 +335,10 @@ pub fn bake_layers(
         Some(g) => load(&g.height)?.map(|h| (g, h)),
         None => None,
     };
+    let macro_map = match &l.macro_normal {
+        Some(m) => load(&Some(m.map.clone()))?.map(|i| (m, i)),
+        None => None,
+    };
     // The lowest layer with maps is the base (X2: green, X3: red), the others blend over it
     let black = match &l.black {
         Some((d, n, uv)) => Some((load(&Some(d.clone()))?.unwrap(), load(n)?, *uv)),
@@ -368,7 +372,7 @@ pub fn bake_layers(
     let mut mr = vec![[0.0f32; 2]; n];
     let mut nrm = vec![[0.0f32; 2]; n];
     let mut covered = vec![false; n];
-    let has_normal = maps.iter().any(|m| m[2].is_some()) || black.as_ref().is_some_and(|b| b.1.is_some());
+    let has_normal = maps.iter().any(|m| m[2].is_some()) || black.as_ref().is_some_and(|b| b.1.is_some()) || macro_map.is_some();
     for t in triangles {
         let p = t.map(|v| [v.uv1[0] * size as f32, v.uv1[1] * size as f32]);
         let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
@@ -389,7 +393,7 @@ pub fn bake_layers(
                 let lerp = |f: &dyn Fn(&LayerVertex) -> f32| b0 * f(&t[0]) + b1 * f(&t[1]) + b2 * f(&t[2]);
                 let uv = [lerp(&|v| v.uv0[0]), lerp(&|v| v.uv0[1])];
                 let weights = [lerp(&|v| f32::from(v.color[0]) / 255.0), lerp(&|v| f32::from(v.color[1]) / 255.0), lerp(&|v| f32::from(v.color[2]) / 255.0)];
-                let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, 0.5], [0.0f32; 2]);
+                let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, l.default_roughness], [0.0f32; 2]);
                 if let Some((d, n, s)) = &black {
                     let (u, v) = (uv[0] * s[0], uv[1] * s[1]);
                     c = sample_wrap(d, u, v).map(srgb_u8_to_linear)[..3].try_into().unwrap();
@@ -427,6 +431,15 @@ pub fn bake_layers(
                             nn[1] += n[1] * w;
                         }
                     }
+                    // TERRAIN_MACRO (perm 48009): n.xy = layers.xy * MacroStrength.y + macro.xy *
+                    // dot(MacroChannelStrength, weights); its alpha is AO, not colour
+                    if let Some((mn, i)) = &macro_map {
+                        let at = if mn.uv1 { [lerp(&|v| v.uv1[0]), lerp(&|v| v.uv1[1])] } else { uv };
+                        let s = sample_wrap(i, at[0] * mn.scale[0], at[1] * mn.scale[1]);
+                        let k: f32 = (0..4).map(|j| mn.channel[j] * w[j]).sum();
+                        let mx = [f32::from(s[0]) / 255.0 * 2.0 - 1.0, -(f32::from(s[1]) / 255.0 * 2.0 - 1.0)];
+                        nn = std::array::from_fn(|j| nn[j] * mn.strength[1] + mx[j] * k);
+                    }
                 }
                 for k in (0..3).filter(|_| !l.lite) {
                     let [diffuse, pack, normal, height] = &maps[k];
@@ -448,7 +461,7 @@ pub fn bake_layers(
                         (None, Some(s)) => [srgb_u8_to_linear(s[1]); 3],
                         _ => [0.5; 3],
                     };
-                    let (metal, rough) = pk.map_or((0.0, 0.5), |s| {
+                    let (metal, rough) = pk.map_or((0.0, l.default_roughness), |s| {
                         let r = f32::from(s[0]) / 255.0;
                         (if plan.specular_workflow { metal_from_specular(r) } else { r }, f32::from(s[2]) / 255.0)
                     });
@@ -849,7 +862,10 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages, cache: &mut TextureCach
     let x4 = match (&plan.char_x4, &plan.pbr_detail) {
         (Some(x), _) => Some(bake_char_x4(plan, x, &mut loader)?),
         (None, Some(d)) => Some(bake_pbr_detail(plan, d, &mut loader)?),
-        (None, None) => None,
+        (None, None) => match &plan.planet {
+            Some(p) => Some(bake_planet(p, &mut loader)?),
+            None => None,
+        },
     };
     let tint = match &plan.tint {
         Some(t) if x4.is_none() => Some((
@@ -1079,6 +1095,90 @@ pub fn detail_texel(
 
 /// Bakes a CharacterPBRDetailDeferred material at the size of its largest per-mesh map.
 /// shortcut: vertex AO is not baked.
+/// One PlanetPBRFlowFillDeferred texel at time 0 from its layer one and two samples (pack: R
+/// specular, G albedo, B roughness; else linear colour) and mask `h`: albedo × DiffuseColor
+/// (lerped to DiffuseColorTwo by `h`) without the specular part, specular tinted by it, and
+/// metal = sat((max(specular) - 0.08) × 3.125) lerping between the two (PS perms 5, 15, D, 1D).
+fn planet_texel(p: &Planet, s: [f32; 3], h: f32) -> ([f32; 3], f32, f32) {
+    let dc: [f32; 3] = std::array::from_fn(|j| p.colors[0][j] + (p.colors[1][j] - p.colors[0][j]) * h);
+    let (albedo, spec, rough) = if p.packmap {
+        ([s[1] * (1.0 - s[0]); 3], [s[0]; 3], s[2])
+    } else {
+        (std::array::from_fn(|j| s[j] * (1.0 - p.specular[j])), p.specular, p.roughness)
+    };
+    let k = ((spec[0] + spec[1] + spec[2]) * 0.5).clamp(0.0, 1.0);
+    let spec: [f32; 3] = std::array::from_fn(|j| spec[j] + k * (spec[j] * dc[j] - spec[j]));
+    let metal = ((spec[0].max(spec[1]).max(spec[2]) - 0.08) * 3.125).clamp(0.0, 1.0);
+    let c = std::array::from_fn(|j| albedo[j] * dc[j] + metal * (spec[j] - albedo[j] * dc[j]));
+    (c, metal, rough.max(0.04))
+}
+
+/// PlanetPBRFlowFillDeferred at time 0: each layer sampled twice along its flow (phases frac(n) and
+/// frac(n + 0.5), n the noise red) and cross-faded by 1 - 2|frac(n + 0.5) - 0.5|.
+fn bake_planet(p: &Planet, loader: &mut Loader) -> Result<(Image, Image, Image)> {
+    let opt = |l: &mut Loader, q: Option<&String>| q.map(|q| l.get(q)).transpose();
+    let noise = opt(loader, p.noise.as_ref())?;
+    let mask = opt(loader, p.mask.as_ref())?;
+    let mut layers = Vec::new();
+    for l in p.layers.iter().flatten() {
+        layers.push((l, loader.get(&l.map)?, opt(loader, l.normal.as_ref())?, opt(loader, l.flow.as_ref())?));
+    }
+    let tiles = layers.iter().map(|l| l.0.tiles[0].abs().max(l.0.tiles[1].abs())).fold(1.0f32, f32::max);
+    let tex = layers.iter().map(|l| l.1.width.max(l.1.height)).max().unwrap_or(512) as f32;
+    let size = ((tex * tiles) as u32).next_power_of_two().clamp(256, 4096.min(loader.max.max(256)));
+    let f = |v: u8| f32::from(v) / 255.0;
+    let (mut bc, mut mr, mut nm) = (Image::new(size, size), Image::new(size, size), Image::new(size, size));
+    for y in 0..size {
+        for x in 0..size {
+            let (u, v) = ((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+            let n = noise.as_ref().map_or(0.0, |i| f(sample_wrap(i, u, v)[0]));
+            let (p0, p1) = (n.fract(), (n + 0.5).fract());
+            let fade = 1.0 - 2.0 * (p1 - 0.5).abs();
+            // Per layer: the map's rgb (pack: raw R, B; albedo linear) and the normal's xy
+            let sampled: Vec<([f32; 3], [f32; 2])> = layers
+                .iter()
+                .map(|(l, map, normal, flow)| {
+                    let fl = flow.as_ref().map_or([0.0; 2], |i| {
+                        let s = sample_wrap(i, u * l.flow_tiles[0], v * l.flow_tiles[1]);
+                        [f(s[0]) * 2.0 - 1.0, f(s[1]) * 2.0 - 1.0]
+                    });
+                    let at = |ph: f32| {
+                        let (su, sv) = (u * l.tiles[0] + fl[0] * ph * l.amount, v * l.tiles[1] + fl[1] * ph * l.amount);
+                        let m = sample_wrap(map, su, sv);
+                        let c = if p.packmap {
+                            [f(m[0]), srgb_u8_to_linear(m[1]), f(m[2])]
+                        } else {
+                            [0, 1, 2].map(|j| srgb_u8_to_linear(m[j]))
+                        };
+                        let nn = normal.as_ref().map_or([0.0; 2], |i| {
+                            let s = sample_wrap(i, su, sv);
+                            [f(s[0]) * 2.0 - 1.0, f(s[1]) * 2.0 - 1.0]
+                        });
+                        (c, nn)
+                    };
+                    let (a, b) = (at(p1), at(p0));
+                    (std::array::from_fn(|j| b.0[j] + fade * (a.0[j] - b.0[j])), std::array::from_fn(|j| b.1[j] + fade * (a.1[j] - b.1[j])))
+                })
+                .collect();
+            let h = if sampled.len() > 1 { mask.as_ref().map_or(0.0, |i| f(sample_wrap(i, u, v)[0])) } else { 0.0 };
+            let (mut s, mut nn): ([f32; 3], [f32; 2]) = sampled[0];
+            if let Some(two) = sampled.get(1) {
+                s = std::array::from_fn(|j| s[j] + h * (two.0[j] - s[j]));
+                nn = std::array::from_fn(|j| nn[j] + h * (two.1[j] - nn[j]));
+            }
+            let (c, metal, rough) = planet_texel(p, s, h);
+            let c = c.map(|v| to_u8(linear_to_srgb(v.clamp(0.0, 1.0))));
+            bc.put(x, y, [c[0], c[1], c[2], 255]);
+            mr.put(x, y, [255, to_u8(rough), to_u8(metal), 255]);
+            let z = (1.0 - nn[0] * nn[0] - nn[1] * nn[1]).max(0.0).sqrt();
+            let len = (nn[0] * nn[0] + nn[1] * nn[1] + z * z).sqrt().max(1e-6);
+            let o = [nn[0], nn[1], z].map(|c| to_u8(c / len * 0.5 + 0.5));
+            nm.put(x, y, [o[0], 255 - o[1], o[2], 255]);
+        }
+    }
+    Ok((bc, mr, nm))
+}
+
 fn bake_pbr_detail(plan: &Plan, d: &PbrDetail, loader: &mut Loader) -> Result<(Image, Image, Image)> {
     let opt = |l: &mut Loader, p: &Option<String>| p.as_deref().map(|p| l.get(p)).transpose();
     let pack = loader.get(&d.macro_pack)?;
@@ -1302,6 +1402,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn planet_texel_follows_the_flow_shader() {
+        let p = Planet {
+            layers: [None, None],
+            noise: None,
+            mask: None,
+            packmap: true,
+            colors: [[0.5, 1.0, 1.0], [1.0; 3]],
+            specular: [0.0; 3],
+            roughness: 1.0,
+        };
+        // No specular: albedo x DiffuseColor, not metal, roughness from blue (at least 0.04)
+        assert_eq!(planet_texel(&p, [0.0, 0.8, 0.0], 0.0), ([0.4, 0.8, 0.8], 0.0, 0.04));
+        // Specular 1: fully metal, coloured by DiffuseColor
+        let (c, metal, _) = planet_texel(&p, [1.0, 0.8, 0.5], 0.0);
+        assert_eq!((c, metal), ([0.5, 1.0, 1.0], 1.0));
+    }
+
+    #[test]
     fn lite_weights_normalise_with_black_underneath() {
         // No vertex weight: black alone
         assert_eq!(lite_weights([0.0; 3], [Some(0.5), None, None, Some(0.0)], [0.1; 3]), [0.0, 0.0, 0.0, 1.0]);
@@ -1437,6 +1555,7 @@ mod tests {
             char_emission: None,
             alpha_cutoff: None,
             vertex_ao: false,
+            planet: None,
         };
         let b = bake(&plan, &mut packages, &mut TextureCache::default(), u32::MAX).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -301,6 +301,24 @@ pub struct Layers {
     /// `normal` the PackMaps (normal xy, metal, height in alpha); the layers, black among them, are
     /// summed by normalised height-sharpened weights instead of lerped.
     pub lite: bool,
+    /// Roughness of a layer without a pack map: TerrainFillDeferred writes none, its G-buffer
+    /// roughness is the constant 1 (every permutation: `mov o1.zw, l(0,0,0,1)`, metal `o0.w = 0`).
+    pub default_roughness: f32,
+    /// TerrainLiteFillDeferred TERRAIN_MACRO.
+    pub macro_normal: Option<MacroNormal>,
+}
+
+/// TerrainLiteFillDeferred's macro normal map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacroNormal {
+    pub map: String,
+    /// `VS:MacroUvChannel`: read over UV1, else UV0, scaled by `VS:MacroUvScale`.
+    pub uv1: bool,
+    pub scale: [f32; 2],
+    /// `PS:MacroStrength`: y scales the layer normals.
+    pub strength: [f32; 4],
+    /// `PS:MacroChannelStrength` (red, green, blue, black): the macro normal's weight per layer.
+    pub channel: [f32; 4],
 }
 
 /// Per-layer tints of TerrainPBRFillDeferred, lerped across the layers like their maps and
@@ -502,6 +520,71 @@ pub struct Plan {
     pub alpha_cutoff: Option<f32>,
     /// VERTEX_AO: occlusion is the mesh's vertex AO byte (see [`crate::pbr::apply_vertex_ao`]).
     pub vertex_ao: bool,
+    /// PlanetPBRFlowFillDeferred: flowing layers, baked as the frame at time 0.
+    pub planet: Option<Planet>,
+}
+
+/// One PlanetPBRFlowFillDeferred layer: its colour (or pack) and normal maps, sampled at
+/// `uv * tiles + flow * phase * amount`, the flow vectors from `flow` at `uv * flow_tiles`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanetLayer {
+    pub map: String,
+    pub normal: Option<String>,
+    pub flow: Option<String>,
+    pub flow_tiles: [f32; 2],
+    pub tiles: [f32; 2],
+    pub amount: f32,
+}
+
+/// PlanetPBRFlowFillDeferred (PS perms 5/15 one layer, D/1D two): layer one, and with
+/// BLENDS=LAYERS_X2 layer two over it by `mask` (HeightMap red); flow phase from `noise` red.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planet {
+    pub layers: [Option<PlanetLayer>; 2],
+    pub noise: Option<String>,
+    pub mask: Option<String>,
+    /// AUTHORED_AS_PACKMAP: maps are pack maps (R specular, G albedo, B roughness).
+    pub packmap: bool,
+    /// `PS:DiffuseColor`, `PS:DiffuseColorTwo`.
+    pub colors: [[f32; 3]; 2],
+    /// `PS:SpecularColor` and `PS:Roughness` (AUTHORED_AS_DIFFUSE).
+    pub specular: [f32; 3],
+    pub roughness: f32,
+}
+
+fn planet(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> Option<Planet> {
+    if !m.get("Shader2").is_some_and(|s| s.ends_with("/PlanetPBRFlowFillDeferred.hlsl")) {
+        return None;
+    }
+    let packmap = m.get("AUTHORING") != Some("AUTHORED_AS_DIFFUSE");
+    let c = |k: &str, d: [f32; 4]| m.color(k).unwrap_or(d);
+    let layer = |suffix: &str, flow_key: &str, tiles_key: &str, amount_key: &str| {
+        let map = tex(&format!("{}{suffix}", if packmap { "PackMap" } else { "DiffuseMap" }))?;
+        let (f, t) = (c(flow_key, [1.0; 4]), c(tiles_key, [1.0; 4]));
+        Some(PlanetLayer {
+            map,
+            normal: tex(&format!("NormalMap{suffix}")),
+            flow: tex(&format!("FlowMap{suffix}")),
+            flow_tiles: [f[0], f[1]],
+            tiles: [t[0], t[1]],
+            amount: m.float(amount_key).unwrap_or(0.0),
+        })
+    };
+    let two = m.get("BLENDS") == Some("LAYERS_X2");
+    let one = layer("", "PS:FlowMapTilesPan", "PS:LayerOneTilesPan", "PS:FlowAmount")?;
+    let rgb = |v: [f32; 4]| [v[0], v[1], v[2]];
+    Some(Planet {
+        layers: [
+            Some(one),
+            two.then(|| layer("1", "PS:FlowMapTwoTilesPan", "PS:LayerTwoTilesPan", "PS:FlowTwoAmount")).flatten(),
+        ],
+        noise: tex("FlowNoise"),
+        mask: two.then(|| tex("HeightMap")).flatten(),
+        packmap,
+        colors: [rgb(c("PS:DiffuseColor", [1.0; 4])), rgb(c("PS:DiffuseColorTwo", [1.0; 4]))],
+        specular: rgb(c("PS:SpecularColor", [0.0; 4])),
+        roughness: m.float("PS:Roughness").unwrap_or(0.5),
+    })
 }
 
 /// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
@@ -657,6 +740,18 @@ impl Plan {
                         .map(|d| (d, tex(&format!("Layer_Black_{normal_key}")), [uv01[0], uv01[1]])),
                     basis_normals,
                     lite,
+                    default_roughness: if legacy { 1.0 } else { 0.5 },
+                    macro_normal: (lite && m.flag("TERRAIN_MACRO")).then(|| tex("TerrainMacroMap")).flatten().map(|t| {
+                        let s = uv("VS:MacroUvScale", [1.0; 4]);
+                        let ms = uv("PS:MacroStrength", [1.0; 4]);
+                        MacroNormal {
+                            map: t,
+                            uv1: uv("VS:MacroUvChannel", [1.0; 4])[0] != 0.0,
+                            scale: [s[0], s[1]],
+                            strength: ms,
+                            channel: uv("PS:MacroChannelStrength", [1.0; 4]),
+                        }
+                    }),
                 };
                 (l.diffuse.iter().chain(&l.pack).any(Option::is_some)).then_some(l)
             })
@@ -716,7 +811,7 @@ impl Plan {
             // HairFillDeferred's DiffuseMap is its only colour map, not a layer; layered materials
             // bake their blend over UV1, so this texture only stands in without UV1
             let hair = m.get("Shader2").is_some_and(|s| s.ends_with("/HairFillDeferred.hlsl"));
-            if albedo != Source::Constant(1.0) && !hair && layers.is_none() {
+            if albedo != Source::Constant(1.0) && !hair && layers.is_none() && planet(m, &tex).is_none() {
                 unsupported.push("environment layers (first layer only)".into());
             }
             normal = normal.or_else(|| {
@@ -912,6 +1007,7 @@ impl Plan {
             layers,
             char_x4,
             pbr_detail,
+            planet: planet(m, &tex),
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: liquid
