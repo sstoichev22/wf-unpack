@@ -1,7 +1,8 @@
 //! Exports a [`LevelDescription`] to glTF: models are stored once and
 //! instanced by nodes, materials are baked as for single models.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -17,7 +18,8 @@ use crate::level::{punctual_light, InstanceRole, LevelDescription, Transform};
 use crate::lightmap::LightmapPage;
 use crate::material::{folder, output_stem, resolve_path};
 use crate::model::{Model, ModelHeader};
-use crate::pbr::{layer_triangles, shrink, LayerVertex, MaterialBaker};
+use crate::material::Source;
+use crate::pbr::{layer_triangles, shrink, Image, LayerVertex, MaterialBaker};
 use crate::physx::{read_shapes, Collider, Shape};
 use crate::probe::{radiance_hdr, Probe};
 use crate::scene;
@@ -87,6 +89,11 @@ struct Materials<'a> {
     opts: &'a ExportOptions,
     cache: HashMap<String, usize>,
     layered: HashMap<String, bool>,
+    /// Image files written so far, numbering the next.
+    files: usize,
+    plain: HashMap<(String, bool), GltfMaterial>,
+    /// PNG encodes running in the background (material path, encoder), at most one per core.
+    writing: VecDeque<(String, std::thread::JoinHandle<Result<()>>)>,
 }
 
 impl Materials<'_> {
@@ -116,70 +123,147 @@ impl Materials<'_> {
         if let Some(&i) = self.cache.get(&key) {
             return i;
         }
-        let short = path.rsplit('/').next().unwrap_or(path).to_string();
-        let mut mat = GltfMaterial::named(short);
-        if let Some(baker) = &mut self.baker {
-            match baker.plan(path, path).and_then(|plan| {
-                let mut baked = baker.bake(&plan)?;
-                let mut layered = false;
-                if let Some((_, tris)) = &layer {
-                    if let Some(b) = baker.bake_layers(&plan, tris, self.opts.max_texture.unwrap_or(4096))? {
-                        (baked.base_color, baked.metallic_roughness, baked.normal) =
-                            (Some(b.base_color), Some(b.metallic_roughness), b.normal);
-                        (baked.base_color_factor, baked.metallic_factor, baked.roughness_factor) =
-                            ([1.0; 4], 1.0, 1.0);
-                        layered = true;
-                    }
+        let max = self.opts.max_texture.unwrap_or(4096);
+        let bake = match (&layer, &mut self.baker) {
+            // A plan that fails is reported by `plain`
+            (Some((_, tris)), Some(baker)) => match baker.plan(path, path) {
+                Ok(plan) => baker.bake_layers(&plan, tris, max).unwrap_or_else(|e| {
+                    report.material_failures.push((path.to_string(), format!("{e:#}")));
+                    None
+                }),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        let Some(b) = bake else {
+            let i = match self.cache.get(path) {
+                Some(&i) => i,
+                None => {
+                    let mat = self.plain(path, false, report);
+                    self.add(w, path.to_string(), &mat, report)
                 }
-                Ok((layered, baked))
-            }) {
-                Ok((layered, baked)) => {
-                    mat.layered = layered;
-                    let n = self.cache.len();
-                    for (slot, suffix, img) in [
-                        (Slot::BaseColor, "base", &baked.base_color),
-                        (
-                            Slot::MetallicRoughness,
-                            "metal_rough",
-                            &baked.metallic_roughness,
-                        ),
-                        (Slot::Normal, "normal", &baked.normal),
-                        (Slot::Emissive, "emissive", &baked.emissive),
-                    ] {
-                        let Some(img) = img else { continue };
-                        let file = format!("m{n:03}_{}_{suffix}.png", output_stem(path));
-                        let png = match self.opts.max_texture {
-                            Some(max) if img.width.max(img.height) > max => {
-                                shrink(img.clone(), max).to_png()
-                            }
-                            _ => img.to_png(),
-                        };
-                        match png.and_then(|p| Ok(fs::write(self.out_dir.join(&file), p)?)) {
-                            Ok(()) => mat.images.push((slot, file)),
-                            Err(e) => report
-                                .material_failures
-                                .push((path.to_string(), format!("{e:#}"))),
-                        }
-                    }
-                    mat.base_color_factor = baked.base_color_factor;
-                    mat.metallic_factor = baked.metallic_factor;
-                    mat.roughness_factor = baked.roughness_factor;
-                    mat.emissive_factor = baked.emissive_factor;
-                    mat.emissive_strength = baked.emissive_strength;
-                    mat.alpha_mask = baked.alpha_mask;
-                }
-                Err(e) => report
-                    .material_failures
-                    .push((path.to_string(), format!("{e:#}"))),
+            };
+            self.cache.insert(key, i);
+            return i;
+        };
+        // Models with the same UV1 layout and vertex colours bake the same images: share them
+        let mut h = DefaultHasher::new();
+        for img in [Some(&b.base_color), Some(&b.metallic_roughness), b.normal.as_ref()].into_iter().flatten() {
+            (img.width, img.height, &img.rgba).hash(&mut h);
+        }
+        let same = format!("{path}#{:016x}", h.finish());
+        if let Some(&i) = self.cache.get(&same) {
+            self.cache.insert(key, i);
+            return i;
+        }
+        // The layer bake replaces base colour, metallic-roughness and normal; the rest is the material's own
+        let mut mat = self.plain(path, true, report);
+        for (slot, suffix, img) in [
+            (Slot::BaseColor, "base", Some(&b.base_color)),
+            (Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
+            (Slot::Normal, "normal", b.normal.as_ref()),
+        ] {
+            if let Some(img) = img {
+                self.write(path, suffix, img, &mut mat, slot, report);
             }
         }
-        let i = w.add_material(&mat);
+        (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
+        mat.layered = true;
+        let i = self.add(w, same, &mat, report);
+        self.cache.insert(key, i);
+        i
+    }
+
+    fn add(&mut self, w: &mut LevelWriter, key: String, mat: &GltfMaterial, report: &mut ExportReport) -> usize {
+        let i = w.add_material(mat);
         self.cache.insert(key, i);
         report.materials += 1;
         i
     }
-}
 
+    /// A material's own bake; `layered` leaves out what a layer bake replaces, which then needs
+    /// no textures loaded.
+    fn plain(&mut self, path: &str, layered: bool, report: &mut ExportReport) -> GltfMaterial {
+        let key = (path.to_string(), layered);
+        if let Some(m) = self.plain.get(&key) {
+            return m.clone();
+        }
+        let short = path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut mat = GltfMaterial::named(short);
+        let baked = match &mut self.baker {
+            Some(baker) => baker.plan(path, path).and_then(|mut plan| {
+                if layered {
+                    (plan.albedo, plan.roughness, plan.metalness) =
+                        (Source::Constant(1.0), Source::Constant(1.0), Source::Constant(0.0));
+                    (plan.tint, plan.normal, plan.char_x4) = (None, None, None);
+                }
+                baker.bake_max(&plan, self.opts.max_texture.unwrap_or(u32::MAX))
+            }),
+            None => return mat,
+        };
+        match baked {
+            Ok(baked) => {
+                for (slot, suffix, img) in [
+                    (Slot::BaseColor, "base", &baked.base_color),
+                    (Slot::MetallicRoughness, "metal_rough", &baked.metallic_roughness),
+                    (Slot::Normal, "normal", &baked.normal),
+                    (Slot::Emissive, "emissive", &baked.emissive),
+                ] {
+                    if let Some(img) = img {
+                        self.write(path, suffix, img, &mut mat, slot, report);
+                    }
+                }
+                mat.base_color_factor = baked.base_color_factor;
+                mat.metallic_factor = baked.metallic_factor;
+                mat.roughness_factor = baked.roughness_factor;
+                mat.emissive_factor = baked.emissive_factor;
+                mat.emissive_strength = baked.emissive_strength;
+                mat.alpha_mask = baked.alpha_mask;
+            }
+            Err(e) => report.material_failures.push((path.to_string(), format!("{e:#}"))),
+        }
+        self.plain.insert(key, mat.clone());
+        mat
+    }
+
+    /// Writes one image of `path`'s material (shrunk to `--max-texture`) and puts it in `slot`.
+    fn write(&mut self, path: &str, suffix: &str, img: &Image, mat: &mut GltfMaterial, slot: Slot, report: &mut ExportReport) {
+        let file = format!("m{:03}_{}_{suffix}.png", self.files, output_stem(path));
+        self.files += 1;
+        // Encoding is most of a level's material time: do it on another core, the bake goes on
+        if self.writing.len() >= std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            self.wait_one(report);
+        }
+        let (img, max, to) = (img.clone(), self.opts.max_texture, self.out_dir.join(&file));
+        let encode = std::thread::spawn(move || -> Result<()> {
+            let png = match max {
+                Some(max) if img.width.max(img.height) > max => shrink(img, max).to_png(),
+                _ => img.to_png(),
+            }?;
+            Ok(fs::write(to, png)?)
+        });
+        self.writing.push_back((path.to_string(), encode));
+        mat.images.push((slot, file));
+    }
+
+    /// Waits for the oldest background PNG write and reports its failure.
+    fn wait_one(&mut self, report: &mut ExportReport) {
+        let Some((path, encode)) = self.writing.pop_front() else { return };
+        let failure = match encode.join() {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "PNG encoder panicked".to_string(),
+        };
+        report.material_failures.push((path, failure));
+    }
+
+    /// Waits for every background PNG write.
+    fn finish(&mut self, report: &mut ExportReport) {
+        while !self.writing.is_empty() {
+            self.wait_one(report);
+        }
+    }
+}
 /// glTF wants column-major matrices.
 fn column_major(m: [[f32; 4]; 4]) -> Vec<f32> {
     (0..16).map(|k| m[k % 4][k / 4]).collect()
@@ -450,6 +534,9 @@ pub fn export_level(
         opts,
         cache: HashMap::new(),
         layered: HashMap::new(),
+        files: 0,
+        plain: HashMap::new(),
+        writing: VecDeque::new(),
     };
 
     // Models, one at a time; only those some placed instance uses
@@ -711,6 +798,7 @@ pub fn export_level(
         "sky": sky,
         "atmosphere": atmosphere.to_json(),
     }));
+    materials.finish(&mut report);
     report.buffer_bytes = w.buffer_len();
     w.finish(name, out_dir)?;
     Ok(report)

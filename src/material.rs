@@ -198,6 +198,16 @@ pub struct Layers {
     pub tints: Option<LayerTints>,
     /// GRADIENT_TINTS=GT_BLUE_HEIGHT.
     pub gradient: Option<GradientTint>,
+    /// TerrainFillDeferred LAYERS=X4: the black base layer's diffuse, normal and UV0 tiling; red,
+    /// green and blue then all blend over it.
+    pub black: Option<(String, Option<String>, [f32; 2])>,
+    /// TerrainFillDeferred NORMALS=OCCLUSION_MAP: the layer "normal" maps hold the three
+    /// Half-Life 2 basis weights, not a tangent-space normal.
+    pub basis_normals: bool,
+    /// TerrainLiteFillDeferred: `diffuse` holds the PackTwoMaps (albedo, roughness in alpha) and
+    /// `normal` the PackMaps (normal xy, metal, height in alpha); the layers, black among them, are
+    /// summed by normalised height-sharpened weights instead of lerped.
+    pub lite: bool,
 }
 
 /// Per-layer tints of TerrainPBRFillDeferred, lerped across the layers like their maps and
@@ -418,26 +428,62 @@ impl Plan {
             .then(|| {
                 let slot = |k: usize, s: &str| tex(&format!("Layer_{}_{s}", LAYER[k]));
                 let uv = |key: &str, d: [f32; 4]| m.color(key).unwrap_or(d);
-                let (uv01, uv23) = (uv("PS:LayerUV01", [1.0; 4]), uv("PS:LayerUV23", [1.0; 4]));
                 let inverted = uv("PS:HeightMapsInverted", [0.0; 4]);
+                // The shader samples only the layers LAYERS names: X2 green and blue (green the base),
+                // X3 red, green and blue (red the base), X4 those over black
+                let layers = m.get("LAYERS").unwrap_or_default();
+                let shader = |s: &str| m.get("Shader2").is_some_and(|v| v.ends_with(s));
+                // TerrainFillDeferred (legacy, no pack maps): diffuse always, VS:LayerUV01 = black xy,
+                // red zw, VS:LayerUV23 = green xy, blue zw (VS: o2 = uv * cb10, o3 = uv * cb11)
+                let legacy = shader("/TerrainFillDeferred.hlsl");
+                // TerrainLiteFillDeferred: black, red, green, blue (X2 black and red, X3 to green), each
+                // a PackMap (normal xy, metal, height) and a PackTwoMap (albedo, roughness); the same
+                // UV layout from PS:LayerUV01/23 (PS: uv * cb0, uv * cb1)
+                let lite = shader("/TerrainLiteFillDeferred.hlsl");
+                let used = |k: usize| match (lite, layers) {
+                    (true, "X2") => k < 1,
+                    (true, "X3") => k < 2,
+                    (_, l) => l != "X2" || k > 0,
+                };
+                let basis_normals = legacy && m.get("NORMALS") == Some("OCCLUSION_MAP");
+                let (diffuse_key, normal_key) = match () {
+                    _ if lite => ("PackTwoMap", "PackMap"),
+                    _ if basis_normals => ("DiffuseMap", "OcclusionMap"),
+                    _ => ("DiffuseMap", "NormalMap"),
+                };
+                let (uv01, uv_scale) = if legacy || lite {
+                    let p = if lite { "PS" } else { "VS" };
+                    let (a, b) = (uv(&format!("{p}:LayerUV01"), [1.0; 4]), uv(&format!("{p}:LayerUV23"), [1.0; 4]));
+                    (a, [[a[2], a[3]], [b[0], b[1]], [b[2], b[3]]])
+                } else {
+                    let (a, b) = (uv("PS:LayerUV01", [1.0; 4]), uv("PS:LayerUV23", [1.0; 4]));
+                    (a, [[a[0], a[1]], [a[2], a[3]], [b[0], b[1]]])
+                };
                 let l = Layers {
                     diffuse: std::array::from_fn(|k| {
-                        m.flag(&format!("USE_DIFFUSE_MAP_{}", LAYER[k].to_uppercase()))
-                            .then(|| slot(k, "DiffuseMap"))
-                            .flatten()
+                        (used(k)
+                            && (legacy || lite || m.flag(&format!("USE_DIFFUSE_MAP_{}", LAYER[k].to_uppercase()))))
+                        .then(|| slot(k, diffuse_key))
+                        .flatten()
                     }),
-                    pack: std::array::from_fn(|k| slot(k, "PackMap")),
-                    normal: std::array::from_fn(|k| slot(k, "NormalMap")),
+                    pack: std::array::from_fn(|k| (used(k) && !lite).then(|| slot(k, "PackMap")).flatten()),
+                    normal: std::array::from_fn(|k| used(k).then(|| slot(k, normal_key)).flatten()),
                     height: std::array::from_fn(|k| {
-                        m.flag("HEIGHT_MAP_BLENDING").then(|| slot(k, "HeightMap")).flatten()
+                        (used(k) && m.flag("HEIGHT_MAP_BLENDING")).then(|| slot(k, "HeightMap")).flatten()
                     }),
-                    uv_scale: [[uv01[0], uv01[1]], [uv01[2], uv01[3]], [uv23[0], uv23[1]]],
+                    uv_scale,
                     blending: std::array::from_fn(|k| {
                         m.float(&format!("PS:BlendingConstant{}", k + 1)).unwrap_or(0.5)
                     }),
                     inverted: [inverted[0], inverted[1], inverted[2]],
                     tints: layer_tints(m),
                     gradient: gradient_tint(m, slot(2, "HeightMap")),
+                    black: ((legacy && layers == "X4") || lite)
+                        .then(|| tex(&format!("Layer_Black_{diffuse_key}")))
+                        .flatten()
+                        .map(|d| (d, tex(&format!("Layer_Black_{normal_key}")), [uv01[0], uv01[1]])),
+                    basis_normals,
+                    lite,
                 };
                 (l.diffuse.iter().chain(&l.pack).any(Option::is_some)).then_some(l)
             })
@@ -494,7 +540,8 @@ impl Plan {
             {
                 albedo = Source::Channel(t, 1);
             }
-            if albedo != Source::Constant(1.0) {
+            // Layered materials bake their blend over UV1; this texture only stands in without UV1
+            if albedo != Source::Constant(1.0) && layers.is_none() {
                 unsupported.push("environment layers (first layer only)".into());
             }
             normal = normal.or_else(|| {
