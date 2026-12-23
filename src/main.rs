@@ -1024,7 +1024,7 @@ fn auto_materials(
         mat.emissive_factor = baked.emissive_factor;
         mat.emissive_strength = baked.emissive_strength;
         mat.alpha_mask = baked.alpha_mask;
-        mat.vertex_tints = plan.vertex_tints;
+        mat.vertex_tints = plan.vertex_tints.clone();
         done.insert(path, mat.clone());
         result.push(mat);
     }
@@ -1686,10 +1686,10 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
                         None => "none".to_string(),
                         Some(t) => format!(
                             "{}{}",
-                            if t.layout == MaskLayout::PackAlphaQuadrants {
-                                "pack map alpha quadrants"
-                            } else {
-                                "separate tint mask"
+                            match t.layout {
+                                MaskLayout::PackAlphaQuadrants => "pack map alpha quadrants",
+                                MaskLayout::Alpha => "one colour by mask alpha",
+                                MaskLayout::Channels => "separate tint mask",
                             },
                             if t.default_colors {
                                 ", default palette"

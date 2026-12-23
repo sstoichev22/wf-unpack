@@ -168,6 +168,15 @@ pub enum Source {
     Constant(f32),
 }
 
+/// Per-vertex tints of the tint-stack materials, picked by [`crate::model::Vertex::paint`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertexTints {
+    /// VERTEX_ALPHA_TINT_STACK (low byte, fifths) rather than VERTEX_TINT_STACK (high byte, tenths).
+    pub alpha: bool,
+    /// Linear colour multipliers, one per layer.
+    pub colors: Vec<[f32; 3]>,
+}
+
 /// Where the four tint mask layers are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskLayout {
@@ -177,6 +186,8 @@ pub enum MaskLayout {
     /// layers as a 2x2 grid of half-size copies, R top-left, G top-right,
     /// B bottom-left, A bottom-right.
     PackAlphaQuadrants,
+    /// `DETAILING=TINT_COLOR(_BLEND)`: one tint, `PS:TintColor`, weighted by the mask's alpha.
+    Alpha,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,7 +232,7 @@ pub struct Plan {
     pub hair_tint: Option<[f32; 3]>,
     /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
     /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
-    pub vertex_tints: Option<[[f32; 3]; 5]>,
+    pub vertex_tints: Option<VertexTints>,
 }
 
 impl Plan {
@@ -234,7 +245,8 @@ impl Plan {
         }
         let tex = |slot: &str| m.texture(slot).filter(|t| exists(t));
         let mut unsupported = Vec::new();
-        let packmap = (m.get("PACKMAP") == Some("PACK_MAP") || m.flag("PACK_MAP"))
+        // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
+        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP"))
             .then(|| tex("PackMap"))
             .flatten();
         let roughness_const = m.float("PS:Roughness").unwrap_or(0.5);
@@ -368,19 +380,25 @@ impl Plan {
             })
         };
         let vertex_tints = matches!(m.get("DETAILING"), Some("VERTEX_TINT_STACK" | "VERTEX_ALPHA_TINT_STACK")).then(|| {
-            let rgb = |k: &str, d: [f32; 4]| {
-                let c = m.color(&format!("VS:{k}")).or_else(|| m.color(&format!("PS:{k}"))).unwrap_or(d);
-                [c[0], c[1], c[2]]
+            let rgb = |k: &str| {
+                let c = m.color(&format!("VS:{k}")).or_else(|| m.color(&format!("PS:{k}")))?;
+                Some([c[0], c[1], c[2]])
             };
-            let base = rgb("BaseTintColor", [0.5; 4]);
-            let tints: [[f32; 3]; 4] = std::array::from_fn(|i| rgb(&format!("TintColor{i}"), DEFAULT_TINTS[i]));
-            std::array::from_fn(|layer| {
-                let mut mask = [0u8; 4];
-                if layer > 0 {
-                    mask[layer - 1] = 255;
-                }
-                crate::pbr::layered_tint(mask, base, &tints)
-            })
+            let alpha = m.get("DETAILING") == Some("VERTEX_ALPHA_TINT_STACK");
+            // Alpha stacks list TintColor0-5 and no base; the others BaseTintColor then TintColor0-3
+            let list: Vec<[f32; 3]> = if alpha {
+                (0..6).map(|i| rgb(&format!("TintColor{i}")).unwrap_or([0.5; 3])).collect()
+            } else {
+                std::iter::once(rgb("BaseTintColor").unwrap_or([0.5; 3]))
+                    .chain((0..4).map(|i| rgb(&format!("TintColor{i}")).unwrap_or_else(|| {
+                        let d = DEFAULT_TINTS[i];
+                        [d[0], d[1], d[2]]
+                    })))
+                    .collect()
+            };
+            // Doubled like the mask tints: 0.5 leaves the albedo as it is
+            let colors = list.iter().map(|&c| crate::pbr::layered_tint([0; 4], c, &[[0.0; 3]; 4])).collect();
+            VertexTints { alpha, colors }
         });
         let tint = match m.get("DETAILING") {
             _ if x4_mask.is_some() => tint_from(x4_mask.clone(), MaskLayout::Channels),
@@ -398,6 +416,19 @@ impl Plan {
                 tint
             }
             Some("VERTEX_TINT_STACK" | "VERTEX_ALPHA_TINT_STACK") => None,
+            Some(mode @ ("TINT_COLOR" | "TINT_COLOR_BLEND")) => {
+                if mode == "TINT_COLOR_BLEND" {
+                    unsupported.push("DETAILING=TINT_COLOR_BLEND (blend part)".into());
+                }
+                let tint = m.color("PS:TintColor").unwrap_or([0.5; 4]);
+                packmap.clone().or_else(|| tex("DiffuseMap")).map(|mask| Tint {
+                    mask,
+                    layout: MaskLayout::Alpha,
+                    colors: [tint, tint, tint, tint],
+                    base: [0.5; 3],
+                    default_colors: false,
+                })
+            }
             Some(other) if other != "NONE" => {
                 unsupported.push(format!("DETAILING={other}"));
                 None
@@ -655,7 +686,10 @@ mod plan_tests {
         assert_eq!(plan.albedo, Source::Rgb("/Lotus/W/D.png".into()));
         assert_eq!(plan.metalness, Source::Channel("/Lotus/W/S.png".into(), 0));
         assert!(!plan.specular_workflow);
-        assert_eq!(plan.unsupported, ["DETAILING=TINT_COLOR"]);
+        assert!(plan.unsupported.is_empty());
+        // TINT_COLOR: one colour weighted by the diffuse map's alpha (no pack map here)
+        let tint = plan.tint.as_ref().unwrap();
+        assert_eq!((tint.mask.as_str(), tint.layout), ("/Lotus/W/D.png", MaskLayout::Alpha));
         // Textures that are not in the game fall back to constants
         let plan = Plan::new(&m, |t| t.ends_with("D.png"));
         assert_eq!(plan.roughness, Source::Constant(0.3));

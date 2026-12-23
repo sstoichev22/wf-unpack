@@ -184,6 +184,7 @@ pub fn layered_tint(mask: [u8; 4], base: [f32; 3], tints: &[[f32; 3]; 4]) -> [f3
 pub fn mask_at(mask: &Image, layout: MaskLayout, x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
     match layout {
         MaskLayout::Channels => mask.sample(x, y, w, h),
+        MaskLayout::Alpha => [mask.sample(x, y, w, h)[3], 0, 0, 0],
         MaskLayout::PackAlphaQuadrants => {
             let (hw, hh) = ((mask.width / 2).max(1), (mask.height / 2).max(1));
             let qx = (u64::from(x) * u64::from(hw) / u64::from(w)) as u32;
