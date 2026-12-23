@@ -165,6 +165,9 @@ enum Command {
         /// Also count every TX:/flag key seen (for studying the format)
         #[arg(long)]
         survey: bool,
+        /// Print each material (once) whose outcome contains this text, e.g. "environment layers"
+        #[arg(long)]
+        list: Option<String>,
     },
     /// Load every static and skinned model through the rewrite-bridge provider and validate it
     #[cfg(feature = "bridge")]
@@ -533,8 +536,8 @@ fn main() -> Result<()> {
             limit,
             lighting_environment,
         ),
-        Command::CheckMaterials { game, survey } => {
-            check_materials_cmd(&expand_home(&game), survey)
+        Command::CheckMaterials { game, survey, list } => {
+            check_materials_cmd(&expand_home(&game), survey, list.as_deref())
         }
         Command::Version { strict, game } => {
             std::process::exit(version_cmd::version_cmd(&expand_home(&game), strict)?)
@@ -568,7 +571,7 @@ fn main() -> Result<()> {
             game,
         } => {
             gltf::RAW_VERTEX_COLORS.store(vertex_colors, std::sync::atomic::Ordering::Relaxed);
-            MAX_TEXTURE.store(max_texture.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+            pbr::BAKE_CAP.store(max_texture.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
             model_cmd(
             &expand_home(&game),
             &path,
@@ -957,9 +960,6 @@ fn describe(s: &Source) -> String {
     }
 }
 
-/// `model --max-texture`: the widest baked texture.
-static MAX_TEXTURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-
 /// Resolves each mesh's material through Packages.bin and bakes its textures into `out`.
 fn auto_materials(
     game: &Path,
@@ -1019,7 +1019,7 @@ fn auto_materials(
             }
         };
         eprintln!("material {}: {}", plan.name, describe_plan(&plan));
-        let mut baked = baker.bake_max(&plan, MAX_TEXTURE.load(std::sync::atomic::Ordering::Relaxed))?;
+        let mut baked = baker.bake_max(&plan, pbr::bake_cap())?;
         // Vertex AO follows this model's geometry: its metallic-roughness file is per model
         let ao_model = plan.vertex_ao && plan.layers.is_none();
         if ao_model {
@@ -1082,7 +1082,7 @@ fn auto_materials(
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
             let triangles = pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path));
-            match baker.bake_layers(&plan, &triangles, MAX_TEXTURE.load(std::sync::atomic::Ordering::Relaxed).min(4096))? {
+            match baker.bake_layers(&plan, &triangles, pbr::uv1_cap())? {
                 Some(b) => {
                     let stem = &stems[path.as_str()];
                     mat.images.retain(|(s, _)| *s == gltf::Slot::Emissive);
@@ -1789,7 +1789,8 @@ fn check_packages_cmd(game: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
+fn check_materials_cmd(game: &Path, survey: bool, list: Option<&str>) -> Result<()> {
+    let mut listed = HashSet::new();
     let started = Instant::now();
     let bin = PackagesBin::load(game)?;
     let mut texts = bin.texts()?;
@@ -1985,6 +1986,9 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
             );
             for u in &plan.unsupported {
                 note(format!("not reproduced: {u}"), &path);
+                if list.is_some_and(|l| u.contains(l)) && listed.insert(path.clone()) {
+                    println!("{path}\t{u}");
+                }
             }
         }
         textured_models += usize::from(all_textured);

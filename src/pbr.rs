@@ -34,6 +34,19 @@ use crate::texture::{Texture, TexturePackages};
 /// Resolves material `name` of the model at `model_path` and picks its
 /// textures. The material's own properties may sit in its `H.Misc` entry's
 /// attribute text.
+/// The widest tiled texture a bake reads (`model --max-texture`); unlimited by default.
+pub static BAKE_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+pub fn bake_cap() -> u32 {
+    BAKE_CAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The widest bake over a model's own UV1 (layers, architecture, effects): such a bake covers
+/// the whole model and is unique to it, so it gets twice the tiled cap, at most 4096.
+pub fn uv1_cap() -> u32 {
+    bake_cap().saturating_mul(2).min(4096)
+}
+
 pub fn plan_material(
     bin: &PackagesBin,
     texts: &mut TextReader,

@@ -361,7 +361,7 @@ pub fn bake_fx(fx: &Fx, packages: &mut TexturePackages) -> Result<Option<FxBake>
         .filter_map(|(l, i)| i.as_ref().map(|i| i.width.max(i.height) as f32 * l.scale[0].abs().max(l.scale[1].abs()).max(1.0)))
         .fold(64.0f32, f32::max)
         .min(2048.0) as u32;
-    let size = size.next_power_of_two().min(2048);
+    let size = size.next_power_of_two().min(2048).min(crate::pbr::uv1_cap());
     let mut px = vec![([0.0f32; 3], 0.0f32); size as usize * size as usize];
     for y in 0..size {
         for x in 0..size {

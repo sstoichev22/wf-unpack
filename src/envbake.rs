@@ -209,7 +209,7 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[EnvVert
     .into_iter()
     .fold(256.0f32, f32::max)
     .min(4096.0) as u32;
-    let size = size.next_power_of_two().min(4096);
+    let size = size.next_power_of_two().min(crate::pbr::uv1_cap());
     let [ac, ab, ast, ans, adn] = a.aux_params;
     // Vertex attributes, interpolated like the rasteriser does: uv0, uv1, tint, rough/spec/detail
     // multipliers, trim, aux weight, vertex AO
@@ -505,7 +505,7 @@ pub fn bake_blend(b: &Blend, packages: &mut TexturePackages, triangles: &[[EnvVe
     let px = |i: &Option<Rc<Image>>| i.as_ref().map_or(0.0, |i| i.width.max(i.height) as f32);
     let sc = b.uv_scale.iter().fold(1.0f32, |m, s| m.max(s.abs()));
     let size = ([&p0, &p1, &n0, &n1, &dm].into_iter().map(px).fold(0.0, f32::max) * sc * (a0 / a1).sqrt()).clamp(256.0, 4096.0) as u32;
-    let size = size.next_power_of_two().min(4096);
+    let size = size.next_power_of_two().min(crate::pbr::uv1_cap());
     let [c, base] = b.blending;
     let attrs = |v: &EnvVertex| {
         [v.uv0[0] + b.uv_offset[0], v.uv0[1] + b.uv_offset[1], f32::from(v.color[2]) / 255.0, v.up[0], v.up[1], v.up[2]]
@@ -705,7 +705,7 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
         .into_iter()
         .fold(0.0, f32::max);
     let size = (density * (a0 / a1).sqrt()).clamp(256.0, 4096.0) as u32;
-    let size = size.next_power_of_two().min(4096);
+    let size = size.next_power_of_two().min(crate::pbr::uv1_cap());
     let attrs = |v: &EnvVertex| [v.uv0[0], v.uv0[1], f32::from(v.color[0]) / 255.0, f32::from(v.color[2]) / 255.0, v.up[0], v.up[1], v.up[2]];
     let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
     let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
@@ -846,7 +846,7 @@ pub fn bake_parallax(px: &Parallax, packages: &mut TexturePackages) -> Result<Op
     let (pack, normal, room, curtains) = (load(&px.pack)?, load(&px.normal)?, load(&px.room)?, load(&px.curtains)?);
     let glow = load(&px.glow.as_ref().map(|g| g.0.clone()))?;
     let Some(room) = room else { return Ok(None) };
-    let size = [&pack, &normal, &curtains].iter().filter_map(|i| i.as_ref().map(|i| i.width.max(i.height))).fold(512, u32::max).min(2048);
+    let size = [&pack, &normal, &curtains].iter().filter_map(|i| i.as_ref().map(|i| i.width.max(i.height))).fold(512, u32::max).min(2048).min(crate::pbr::uv1_cap());
     let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
     let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
     let n = size as usize * size as usize;

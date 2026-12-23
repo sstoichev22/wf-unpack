@@ -929,7 +929,8 @@ impl Plan {
         }
         // Environment fallback (rock / structural / blend shaders): first usable colour texture we know the layout of.
         // shortcut: ignores tiling scale and layer blending, so tileable detail maps show at 1x; fine for previews.
-        if albedo == Source::Constant(1.0) && !char_layers {
+        // liquids are coloured by their tint constant; their foam map is not a base colour
+        if albedo == Source::Constant(1.0) && !char_layers && !liquid {
             let rgb = [
                 "DetailOnePackMapOne",
                 "Layer_Red_DiffuseMap",
@@ -1486,9 +1487,11 @@ mod plan_tests {
 
     #[test]
     fn sludge_is_a_liquid_coloured_by_its_vertex_base_colour() {
-        let m = material(&[("Shader2", "/EE/Shaders/Deferred/SludgeDeferred.hlsl"), ("VS:BaseColor", "{0.06,0.99,0.58,1}"), ("TX:NormalMap0", "N.png")]);
+        let m = material(&[("Shader2", "/EE/Shaders/Deferred/SludgeDeferred.hlsl"), ("VS:BaseColor", "{0.06,0.99,0.58,1}"), ("TX:NormalMap0", "N.png"), ("TX:FoamDiffuseMap", "F.png")]);
         let plan = Plan::new(&m, |_| true);
         assert_eq!(plan.diffuse_color, [0.06, 0.99, 0.58, 1.0]);
+        assert_eq!(plan.albedo, Source::Constant(1.0));
+        assert!(plan.unsupported.is_empty(), "{:?}", plan.unsupported);
         assert_eq!(plan.normal.as_deref(), Some("/Lotus/W/N.png"));
     }
 
