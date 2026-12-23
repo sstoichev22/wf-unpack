@@ -1062,7 +1062,9 @@ impl Plan {
             rock,
             fx,
             alpha_cutoff,
-            vertex_ao: m.flag("VERTEX_AO"),
+            // RockFillDeferred compiles VERTEX_AO out (its define table forces it to 0, as it forces
+            // USE_PACKED_SPECULAR to 1), so the material flag does nothing there
+            vertex_ao: m.flag("VERTEX_AO") && !family("/RockFillDeferred.hlsl"),
             ao_power: if hair { m.float("PS:AOPower").unwrap_or(1.0) } else { 1.0 },
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))

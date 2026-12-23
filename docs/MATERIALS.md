@@ -113,7 +113,8 @@ family's pixel and vertex permutations (`tools/shadertools`):
   `UP_BLEND_BIAS`, a `DiffuseMap` first layer and, with `UV_TILE`, `PS:UvScale` per layer.
 - `RockFillDeferred`: two detail pack maps blended by the shape map and vertex value through
   their heights, the `UP_BLEND`/`CREASE_BLEND` extra layer, the shape map's brightness and AO,
-  and `SHAPE_ALPHA=TINT_GRADIENT`.
+  and `SHAPE_ALPHA=TINT_GRADIENT`. Its `VERTEX_AO` flag is ignored: the shader's define table
+  forces `VERTEX_AO` to 0.
 
 - `ArchitecturalFillDeferred` with `TX:UvOnePackMap` but another `DETAILING` mode: the same
   UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced).

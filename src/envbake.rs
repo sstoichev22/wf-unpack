@@ -559,7 +559,6 @@ pub struct Rock {
     /// SHAPE_ALPHA=TINT_GRADIENT: PS:TintColor0-3 (alpha scales roughness) and how much of the
     /// tint the extra layer takes (PS:TintGradientBlendedContribution) at PS:TintGradientUvScale.
     pub gradient: Option<([[f32; 4]; 4], f32, [f32; 2])>,
-    pub vertex_ao: bool,
     /// PS:SpecularColor: x is the metalness with SPECULARMAP_IS_METALMAP, else a specular colour.
     pub specular: [f32; 3],
     pub metal_map: bool,
@@ -610,7 +609,6 @@ impl Rock {
             blend_params: v4("BlendParams", [0.0, 1.0, 1.0, 1.0]),
             blend_shape: [f("BlendShapeNormalStrength", 0.0), f("BlendAoStrength", 1.0), f("BlendHeight", 1.0), f("BlendBaseStrength", 0.0)],
             gradient,
-            vertex_ao: m.flag("VERTEX_AO"),
             specular: [spec[0], spec[1], spec[2]],
             metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
         })
@@ -655,14 +653,11 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
         .fold(0.0, f32::max);
     let size = (density * (a0 / a1).sqrt()).clamp(256.0, 4096.0) as u32;
     let size = size.next_power_of_two().min(4096);
-    let attrs = |v: &EnvVertex| {
-        let ao = ((f32::from(v.color[3] >> 1)) * 2.007874).floor() / 255.0;
-        [v.uv0[0], v.uv0[1], f32::from(v.color[0]) / 255.0, f32::from(v.color[2]) / 255.0, ao, v.up[0], v.up[1], v.up[2]]
-    };
+    let attrs = |v: &EnvVertex| [v.uv0[0], v.uv0[1], f32::from(v.color[0]) / 255.0, f32::from(v.color[2]) / 255.0, v.up[0], v.up[1], v.up[2]];
     let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
     let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
-    let texels = raster(triangles, size, attrs, |v: &[f32; 8]| {
-        let (u, vtx, vextra, vao) = ([v[0], v[1]], v[2], v[3], v[4]);
+    let texels = raster(triangles, size, attrs, |v: &[f32; 7]| {
+        let (u, vtx, vextra) = ([v[0], v[1]], v[2], v[3]);
         let at = |i: &Option<Rc<Image>>, s: [f32; 2], d: [f32; 4]| i.as_ref().map_or(d, |i| sample(i, u[0] * s[0], u[1] * s[1]));
         let shape = at(&sm, r.shape_uv, [1.0, 0.5, 0.0, 0.0]);
         let (u1, u2) = ([r.layer_uv[0], r.layer_uv[1]], [r.layer_uv[2], r.layer_uv[3]]);
@@ -694,7 +689,7 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
                 let len = (x * x + y * y + z * z).sqrt().max(1e-4);
                 let s = r.blend_params[3].clamp(0.0, 1.0);
                 let n = [x / len * s, y / len * s, 1.0 + (z / len - 1.0) * s];
-                Some((v[5] * n[0] + v[6] * n[1] + v[7] * n[2]) * r.blend_shape[3] + vextra)
+                Some((v[4] * n[0] + v[5] * n[1] + v[6] * n[2]) * r.blend_shape[3] + vextra)
             }
         };
         let e = e.map(|e| e.clamp(0.0, 1.0));
@@ -708,7 +703,7 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
             }
             None => [1.0; 4],
         };
-        let shade_ao = (r.base_strength[1] * (shape[0] - 1.0) + 1.0).clamp(0.0, 1.0) * if r.vertex_ao { vao } else { 1.0 };
+        let shade_ao = (r.base_strength[1] * (shape[0] - 1.0) + 1.0).clamp(0.0, 1.0);
         let ao = (shade_ao + (1.0 - r.blend_shape[1]) * wx).clamp(0.0, 1.0);
         let base: [f32; 3] = std::array::from_fn(|k| lerp(col[k], lin(ex[k]) * btint[k], wx) * ao);
         let rough = lerp((lerp(p1[3], p2[3], w2) * rough_tint).clamp(0.0, 1.0), (exn[3] * btint[3]).clamp(0.0, 1.0), wx).max(0.04);
