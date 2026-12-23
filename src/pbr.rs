@@ -173,6 +173,27 @@ fn tri_planar_normal(n: [[f32; 2]; 3], w: [f32; 3], t: [f32; 3], b: [f32; 3]) ->
     [dot(t), dot(b)]
 }
 
+/// The y of a corner's glTF bitangent, cross(normal, tangent) * w (see [`crate::scene::Scene`]).
+fn bitangent_y(v: &LayerVertex) -> f32 {
+    (v.normal[2] * v.tangent[0] - v.normal[0] * v.tangent[2]) * v.tangent[3]
+}
+
+/// UP_BLEND_BIAS: the blue weight raised where the surface faces up: sat(sat(up + x) ^ y * z + blue).
+fn up_blend(up: f32, ub: [f32; 4], blue: f32) -> f32 {
+    ((up + ub[0]).clamp(0.0, 1.0).powf(ub[1].max(1e-5)) * ub[2] + blue).clamp(0.0, 1.0)
+}
+
+/// DROP_SHADOW_UNDER_*: the colour under a layer of weight `w` times lerp(1, colour, sat(w * strength)).
+fn drop_shadow(c: [f32; 3], color: [f32; 3], strength: f32, w: f32) -> [f32; 3] {
+    let s = (w * strength).clamp(0.0, 1.0);
+    std::array::from_fn(|j| c[j] * (1.0 + (color[j] - 1.0) * s))
+}
+
+/// TerrainLiteFillDeferred's vertex AO from the low byte of `|position.w|` (see [`LayerVertex::color`]).
+fn lite_vertex_ao(a: u8) -> f32 {
+    (f32::from((a >> 1) & 0x7F) * 2.007_874).floor() / 255.0
+}
+
 /// TerrainLiteFillDeferred's layer weights (red, green, blue, black) from the vertex weights and each
 /// layer's height (None: no such layer): w = max(0.01 v, v - ((1 - h) - v) / BlendingConstant),
 /// black takes 1 - r - g - b unsharpened, and the four are normalised to sum to 1.
@@ -367,6 +388,7 @@ pub fn bake_layers(
         Some(g) => load(&g.height)?.map(|h| (g, h)),
         None => None,
     };
+    let splat = load(&l.splat)?;
     let macro_map = match &l.macro_normal {
         Some(m) => load(&Some(m.map.clone()))?.map(|i| (m, i)),
         None => None,
@@ -482,6 +504,10 @@ pub fn bake_layers(
                         let (two, one) = maps_of(k);
                         two.map(|i| (s(i, k), one.map(|i| (s(i, k), normal_of(i, k, s(i, k))))))
                     });
+                    let weights = splat.as_ref().map_or(weights, |i| {
+                        let s = sample_wrap(i, lerp(&|v| v.uv1[0]), 1.0 - lerp(&|v| v.uv1[1]));
+                        [0, 1, 2].map(|j| f32::from(s[j]) / 255.0)
+                    });
                     let w = lite_weights(weights, texels.map(|t| t.map(|(_, p)| p.map_or(0.0, |p| f32::from(p.0[3]) / 255.0))), l.blending);
                     (c, m, nn) = ([0.0; 3], [0.0; 2], [0.0; 2]);
                     for (t, w) in texels.iter().zip(w) {
@@ -508,6 +534,22 @@ pub fn bake_layers(
                         // AO from the macro alpha (t8.xywz -> z): mad_sat cb0[9].w (MacroStrength.w), a - 1, 1
                         ao = (mn.strength[3] * (f32::from(s[3]) / 255.0 - 1.0) + 1.0).clamp(0.0, 1.0);
                     }
+                    // VERTEX_AO (perm 48029 vs 48009: `mul r0.x, r0.x, v1.w`): the VS's o1.w is
+                    // floor(((|position.w| >> 1) & 0x7F) * 2.007874) / 255, from the colour's A byte
+                    if plan.vertex_ao {
+                        ao *= lerp(&|v| lite_vertex_ao(v.color[3]));
+                    }
+                }
+                // UP_BLEND_BIAS (PS perm 102400849): u = sat(world-y of the base normal, lerped from
+                // flat by UpBlend.w, + UpBlend.x) ^ UpBlend.y; blue weight = sat(u * UpBlend.z + blue)
+                let mut weights = weights;
+                if let (Some(ub), Some(f)) = (l.up_blend, first) {
+                    let (u, v) = (uv[0] * l.uv_scale[f][0], uv[1] * l.uv_scale[f][1]);
+                    let nm = maps[f][2].as_ref().map_or([0.0; 2], |i| decode_normal(sample_wrap(i, u, v)));
+                    let k = ub[3].clamp(0.0, 1.0);
+                    let tn = [nm[0] * k, nm[1] * k, 1.0 + ((1.0 - nm[0] * nm[0] - nm[1] * nm[1]).max(0.0).sqrt() - 1.0) * k];
+                    let up = lerp(&|v| v.tangent[1]) * tn[0] + lerp(&|v| bitangent_y(v)) * tn[1] + lerp(&|v| v.normal[1]) * tn[2];
+                    weights[2] = up_blend(up, ub, weights[2]);
                 }
                 for k in (0..3).filter(|_| !l.lite) {
                     let [diffuse, pack, normal, height] = &maps[k];
@@ -534,6 +576,11 @@ pub fn bake_layers(
                         (if plan.specular_workflow { metal_from_specular(r) } else { r }, f32::from(s[2]) / 255.0)
                     });
                     let nk = normal.as_ref().map_or([0.0, 0.0], |i| decode_normal(sample_wrap(i, u, v)));
+                    // DROP_SHADOW_UNDER_GREEN/BLUE (perms A034010E9, 32B35420E9): what lies beneath
+                    // is multiplied by lerp(1, colour, sat(w * strength)) before this layer goes over it
+                    if let (Some((dc, ds)), false) = (l.drop_shadow[k], Some(k) == first) {
+                        c = drop_shadow(c, dc, ds, w);
+                    }
                     for j in 0..3 {
                         c[j] += (col[j] - c[j]) * w;
                     }
@@ -607,7 +654,7 @@ pub fn bake_layers(
         base_color: out.0,
         metallic_roughness: out.1,
         normal: has_normal.then_some(out.2),
-        occlusion: macro_map.as_ref().is_some_and(|(mn, _)| mn.strength[3] != 0.0),
+        occlusion: macro_map.as_ref().is_some_and(|(mn, _)| mn.strength[3] != 0.0) || (l.lite && plan.vertex_ao),
     }))
 }
 
@@ -1905,6 +1952,24 @@ mod tests {
         // Iris centre with dark diffuse green: k = 0, outer tint
         let c = eye_texel(&e, [0.5, 0.5], [0.2, 0.0, 0.2]);
         assert!((c[0] - 0.2).abs() < 1e-5, "{c:?}");
+    }
+
+    #[test]
+    fn up_blend_and_drop_shadow_follow_the_shader() {
+        // Facing up with UpBlend {0,1,1,_}: blue goes to 1; facing sideways it stays
+        assert_eq!(up_blend(1.0, [0.0, 1.0, 1.0, 0.25], 0.2), 1.0);
+        assert_eq!(up_blend(0.0, [0.0, 1.0, 1.0, 0.25], 0.2), 0.2);
+        assert!((up_blend(0.5, [0.0, 2.0, 0.4, 0.0], 0.0) - 0.1).abs() < 1e-6);
+        // Weight 0.5 at strength 1 darkens halfway to the colour
+        let c = drop_shadow([1.0; 3], [0.5, 0.0, 1.0], 1.0, 0.5);
+        assert_eq!(c, [0.75, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn lite_vertex_ao_reads_bits_1_to_7() {
+        assert_eq!(lite_vertex_ao(0xFF), 1.0);
+        assert_eq!(lite_vertex_ao(0x01), 0.0);
+        assert!((lite_vertex_ao(0x80) - 128.0 / 255.0).abs() < 1e-6);
     }
 
     #[test]

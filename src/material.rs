@@ -308,6 +308,15 @@ pub struct Layers {
     pub macro_normal: Option<MacroNormal>,
     /// TerrainLiteFillDeferred UV_TREATMEANT=TRI_PLANAR: layers projected on the world planes.
     pub tri_planar: bool,
+    /// TerrainPBRFillDeferred UP_BLEND_BIAS: `PS:UpBlend` (wrap, sharpen, strength, normal-map
+    /// contribution) adds the world-up facing of the base layer's normal to the blue weight.
+    pub up_blend: Option<[f32; 4]>,
+    /// TerrainLite AUXILIARY_TEXTURE=SPLAT_MAP: its RGB replaces the vertex weights, read at
+    /// UV1 with v flipped (PS perm 1048089: `mad r0.xy, v2.zw, (1, -1), (0, 1)`).
+    pub splat: Option<String>,
+    /// TerrainPBRFillDeferred DROP_SHADOW_UNDER_GREEN / _BLUE (index 1 / 2): colour and strength
+    /// that darken the blend beneath that layer by its weight.
+    pub drop_shadow: [Option<([f32; 3], f32)>; 3],
 }
 
 /// TerrainLiteFillDeferred's macro normal map.
@@ -733,6 +742,7 @@ impl Plan {
                 // a PackMap (normal xy, metal, height) and a PackTwoMap (albedo, roughness); the same
                 // UV layout from PS:LayerUV01/23 (PS: uv * cb0, uv * cb1)
                 let lite = shader("/TerrainLiteFillDeferred.hlsl");
+                let pbr = shader("/TerrainPBRFillDeferred.hlsl");
                 let used = |k: usize| match (lite, layers) {
                     (true, "X2") => k < 1,
                     (true, "X3") => k < 2,
@@ -779,6 +789,23 @@ impl Plan {
                     lite,
                     default_roughness: if legacy { 1.0 } else { 0.5 },
                     tri_planar: lite && m.get("UV_TREATMEANT") == Some("TRI_PLANAR"),
+                    // shortcut: defaults the materials leave out are the common authored values
+                    // (UpBlend {0,1,1,0.25}, colour w 0.25, strength 1), not read from the shader
+                    up_blend: (pbr && m.flag("UP_BLEND_BIAS")).then(|| uv("PS:UpBlend", [0.0, 1.0, 1.0, 0.25])),
+                    splat: (lite && m.get("AUXILIARY_TEXTURE") == Some("SPLAT_MAP")).then(|| tex("SplatMap")).flatten(),
+                    drop_shadow: {
+                        let ds = |flag: &str, color: &str, strength: &str| {
+                            (pbr && m.flag(flag)).then(|| {
+                                let c = uv(color, [0.5, 0.5, 0.5, 0.25]);
+                                ([c[0], c[1], c[2]], m.float(strength).unwrap_or(1.0))
+                            })
+                        };
+                        [
+                            None,
+                            ds("DROP_SHADOW_UNDER_GREEN", "PS:DropShadowGreenColor", "PS:DropShadowGreenStrength"),
+                            ds("DROP_SHADOW_UNDER_BLUE", "PS:DropShadowColor", "PS:DropShadowStrength"),
+                        ]
+                    },
                     macro_normal: (lite && m.flag("TERRAIN_MACRO")).then(|| tex("TerrainMacroMap")).flatten().map(|t| {
                         let s = uv("VS:MacroUvScale", [1.0; 4]);
                         let ms = uv("PS:MacroStrength", [1.0; 4]);
