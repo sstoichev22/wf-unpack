@@ -115,8 +115,27 @@ family's pixel and vertex permutations (`tools/shadertools`):
   their heights, the `UP_BLEND`/`CREASE_BLEND` extra layer, the shape map's brightness and AO,
   and `SHAPE_ALPHA=TINT_GRADIENT`.
 
+- `ArchitecturalFillDeferred` with `TX:UvOnePackMap` but another `DETAILING` mode: the same
+  UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced).
+
 Left out: lightmaps, per-object random UV offsets and mesh-scale tiling, distance fades
 and stochastic tiling.
+
+## Other environment families
+
+- `SnowFillDeferred`, `IceFillDeferred`, `EffectsPBRFillDeferred`: `TX:PackMap` (R metal or
+  specular, G albedo, B roughness) and `TX:NormalMap` at UV0 x `PS:UvScale.xy`, written as
+  `KHR_texture_transform`; the albedo factor is the mean of `DiffuseColor`/`DiffuseColorTwo`
+  (snow, a flow-phase lerp), `DiffuseColor` (ice) or `2 lerp(lerp(0.5, TintColor,
+  TintSwitches.x), SecondaryTintColor, ...)` (effects). Ice's parallax core layers and snow's
+  flow and blue glow are view or time dependent and left out.
+- `PBRFillDeferred` without a pack map (permutation 11) samples only `TX:DiffuseMap`.
+- Unlit effects (`src/fxbake.rs`): `CombinerFXFill`, `SkyboxFill`, `Emissive.hlsl`,
+  `WeaponEnergy` and `Glass.hlsl` are baked as the frame at time 0 over UV0: a black base
+  colour whose alpha is the coverage (`alphaMode BLEND`) and the effect as emission. Additive
+  and premultiplied blends are emulated as emission c/a with a = max(c). Glass keeps its
+  normal and roughness for reflections. Scrolling, flipbooks, fresnel, soft clips, vertex
+  colours and fog are left out.
 
 The 188 slots whose material is not in Packages.bin name 91 materials: 84 are an empty
 name (`""`, the slot has no material) and 7 (e.g.
