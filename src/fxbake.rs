@@ -31,6 +31,8 @@ pub enum FxOp {
     MultiplyTwoAddOne,
     /// lerp(first, second, smoothstep(lo, hi, third.r))
     LerpByThird([f32; 2]),
+    /// The sum of every layer's red, in all four channels
+    SumRed,
 }
 
 /// One sampled texture: `uv0 * scale + offset`, then `CompressionSwitch` (all channels from
@@ -258,6 +260,42 @@ impl Fx {
                 lit: None,
             });
         }
+        if shader("/Lotus/Shaders/Waterfalls.hlsl") {
+            // Permutation 43, head-on: the mean of four DiffuseMap reds, at uv0 (u, v) lv1lv2Scale.xy,
+            // (-u, v) lv1lv2Scale.zw + PanScale.zw, (u, v) lv3lv4Scale.xy + 2 PanScale.zw and
+            // (-u, v) lv3lv4Scale.zw + 3 PanScale.zw, each times its Scalars component, then
+            // TintColor UnlitAtten; alpha AlphaAtten. The time pan, v^uvPower stretch, desaturation,
+            // fresnel and depth fade are left out
+            let (a, b) = (vec(m, "PS:lv1lv2Scale", [1.0; 4]), vec(m, "PS:lv3lv4Scale", [1.0; 4]));
+            let (pan, sc) = (vec(m, "PS:PanScale", [0.0; 4]), vec(m, "PS:Scalars", [1.0; 4]));
+            let layer = |scale: [f32; 2], k: f32, scalar: f32| FxLayer {
+                texture: m.texture("DiffuseMap"),
+                scale,
+                offset: [pan[2] * k, pan[3] * k],
+                red_squared: false,
+                green: false,
+                alpha_bias: 0.0,
+                scalar: scalar * 0.25,
+            };
+            return Some(Fx {
+                layers: vec![
+                    layer([a[0], a[1]], 0.0, sc[0]),
+                    layer([-a[2], a[3]], 1.0, sc[1]),
+                    layer([b[0], b[1]], 2.0, sc[2]),
+                    layer([-b[2], b[3]], 3.0, sc[3]),
+                ],
+                op: FxOp::SumRed,
+                mapping: FxMapping::Direct,
+                second_tint: None,
+                detail: None,
+                tint,
+                unlit,
+                alpha_atten: f("PS:AlphaAtten", 1.0),
+                blend,
+                base: [0.0; 3],
+                lit: None,
+            });
+        }
         if shader("/EE/Shaders/Glass.hlsl") {
             // Permutation 100009: DiffuseMap(uv0 UvScale.xy).rgb TintColor + BaseColor, plus the
             // reflection (left to the renderer); alpha TintColor.a AlphaAtten DiffuseMap.a
@@ -310,6 +348,7 @@ pub fn combine(op: FxOp, s: &[[f32; 4]]) -> [f32; 4] {
         FxOp::AddTwoMultiplyOne => mul(add(a, b), c),
         FxOp::MultiplyTwoAddOne => add(mul(a, b), c),
         FxOp::LerpByThird(r) => lerp4(a, b, smoothstep(r[0], r[1], c[0])),
+        FxOp::SumRed => [s.iter().map(|x| x[0]).sum(); 4],
     }
 }
 
@@ -443,6 +482,7 @@ mod tests {
         assert_eq!(combine(FxOp::AddTwoMultiplyOne, &[a, b, [0.5; 4]]), [0.35; 4]);
         assert_eq!(combine(FxOp::LerpByThird([0.0, 1.0]), &[a, b, c]), b);
         assert_eq!(combine(FxOp::Add, &[a]), a);
+        assert_eq!(combine(FxOp::SumRed, &[[0.25, 9.0, 9.0, 9.0]; 4]), [1.0; 4]);
         // s = 1: HighColor at full value; s = 0: nothing
         let (rgb, alpha) = tint_map(1.0, [0.5, 0.5, 0.5, 1.0], [0.0; 4], [1.0, 0.0, 0.0, 1.0], [0.0; 4], [0.2, 0.8]);
         assert_eq!((rgb, alpha), ([1.0, 0.0, 0.0], 1.0));
