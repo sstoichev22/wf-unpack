@@ -71,6 +71,11 @@ pub struct Fx {
     pub unlit: f32,
     pub alpha_atten: f32,
     pub blend: FxBlend,
+    /// Glass.hlsl: PS:BaseColor, added to the tinted colour.
+    pub base: [f32; 3],
+    /// Glass.hlsl: a lit surface (environment reflections) keeping the plain bake's normal and
+    /// roughness; holds PS:Roughness.
+    pub lit: Option<f32>,
 }
 
 fn vec<const N: usize>(m: &Material, key: &str, d: [f32; N]) -> [f32; N] {
@@ -154,6 +159,8 @@ impl Fx {
                 unlit,
                 alpha_atten: f("PS:AlphaAtten", 1.0),
                 blend,
+                base: [0.0; 3],
+                lit: None,
             });
         }
         if shader("/SkyboxFill.hlsl") {
@@ -174,7 +181,7 @@ impl Fx {
                 layers.push(layer("SecondaryMap", 1, "PS:Scalar2"));
             }
             let op = if m.get("COMBINER_OP") == Some("MULTIPLY") { FxOp::Multiply } else { FxOp::Add };
-            return Some(Fx { layers, op, mapping: FxMapping::Direct, second_tint: None, detail: None, tint, unlit, alpha_atten: 1.0, blend });
+            return Some(Fx { layers, op, mapping: FxMapping::Direct, second_tint: None, detail: None, tint, unlit, alpha_atten: 1.0, blend, base: [0.0; 3], lit: None });
         }
         if shader("/EE/Shaders/Emissive.hlsl") {
             // Permutation 1: DiffuseMap(uv0 uvTiles) TintColor UnlitAtten; DETAIL_MAP (2001) adds
@@ -201,6 +208,27 @@ impl Fx {
                 unlit,
                 alpha_atten: 1.0,
                 blend,
+                base: [0.0; 3],
+                lit: None,
+            });
+        }
+        if shader("/EE/Shaders/Glass.hlsl") {
+            // Permutation 100009: DiffuseMap(uv0 UvScale.xy).rgb TintColor + BaseColor, plus the
+            // reflection (left to the renderer); alpha TintColor.a AlphaAtten DiffuseMap.a
+            let s = vec(m, "PS:UvScale", [1.0; 2]);
+            let b = vec(m, "PS:BaseColor", [0.0; 3]);
+            return Some(Fx {
+                layers: vec![FxLayer { texture: m.texture("DiffuseMap"), scale: s, offset: [0.0; 2], red_squared: false, alpha_bias: 0.0, scalar: 1.0 }],
+                op: FxOp::Add,
+                mapping: FxMapping::Direct,
+                second_tint: None,
+                detail: None,
+                tint,
+                unlit: 1.0,
+                alpha_atten: f("PS:AlphaAtten", 1.0),
+                blend: FxBlend::Alpha,
+                base: b,
+                lit: Some(f("PS:Roughness", 0.0)),
             });
         }
         None
@@ -313,7 +341,7 @@ pub fn bake_fx(fx: &Fx, packages: &mut TexturePackages) -> Result<Option<FxBake>
                         let d = at(l, &Some(Rc::clone(i)));
                         rgb = std::array::from_fn(|k| rgb[k] + d[k] * atten);
                     }
-                    (std::array::from_fn(|k| rgb[k] * fx.tint[k] * fx.unlit), c[3] * fx.tint[3] * fx.unlit)
+                    (std::array::from_fn(|k| rgb[k] * fx.tint[k] * fx.unlit + fx.base[k]), c[3] * fx.tint[3] * fx.unlit)
                 }
                 FxMapping::Tint { low, high, secondary, range, thresholds } => {
                     let r = threshold(c[0], *thresholds);

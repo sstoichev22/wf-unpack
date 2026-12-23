@@ -1148,9 +1148,13 @@ fn apply_fx(baker: &mut pbr::MaterialBaker, fx: &wf_unpack::fxbake::Fx, mat: &mu
     let (base, emissive) = (format!("{stem}_base.png"), format!("{stem}_emissive.png"));
     fs::write(out.join(&base), b.base_color.to_png()?)?;
     fs::write(out.join(&emissive), b.emissive.to_png()?)?;
-    mat.images = vec![(gltf::Slot::BaseColor, base), (gltf::Slot::Emissive, emissive)];
+    // Glass keeps the plain bake's normal and roughness for its reflections
+    mat.images.retain(|(s, _)| fx.lit.is_some() && !matches!(s, gltf::Slot::BaseColor | gltf::Slot::Emissive));
+    mat.images.extend([(gltf::Slot::BaseColor, base), (gltf::Slot::Emissive, emissive)]);
     mat.base_color_factor = [1.0; 4];
-    (mat.metallic_factor, mat.roughness_factor) = (0.0, 1.0);
+    if fx.lit.is_none() {
+        (mat.metallic_factor, mat.roughness_factor) = (0.0, 1.0);
+    }
     (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], b.strength);
     mat.alpha_blend = fx.blend != wf_unpack::fxbake::FxBlend::Opaque;
     eprintln!("  effect baked at time 0 ({:?}, {:?})", fx.op, fx.blend);
