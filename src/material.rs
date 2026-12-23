@@ -291,6 +291,34 @@ pub struct Layers {
     pub tints: Option<LayerTints>,
     /// GRADIENT_TINTS=GT_BLUE_HEIGHT.
     pub gradient: Option<GradientTint>,
+    /// TerrainFillDeferred LAYERS=X4: the black base layer's diffuse, normal and UV0 tiling; red,
+    /// green and blue then all blend over it.
+    pub black: Option<(String, Option<String>, [f32; 2])>,
+    /// TerrainFillDeferred NORMALS=OCCLUSION_MAP: the layer "normal" maps hold the three
+    /// Half-Life 2 basis weights, not a tangent-space normal.
+    pub basis_normals: bool,
+    /// TerrainLiteFillDeferred: `diffuse` holds the PackTwoMaps (albedo, roughness in alpha) and
+    /// `normal` the PackMaps (normal xy, metal, height in alpha); the layers, black among them, are
+    /// summed by normalised height-sharpened weights instead of lerped.
+    pub lite: bool,
+    /// Roughness of a layer without a pack map: TerrainFillDeferred writes none, its G-buffer
+    /// roughness is the constant 1 (every permutation: `mov o1.zw, l(0,0,0,1)`, metal `o0.w = 0`).
+    pub default_roughness: f32,
+    /// TerrainLiteFillDeferred TERRAIN_MACRO.
+    pub macro_normal: Option<MacroNormal>,
+}
+
+/// TerrainLiteFillDeferred's macro normal map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacroNormal {
+    pub map: String,
+    /// `VS:MacroUvChannel`: read over UV1, else UV0, scaled by `VS:MacroUvScale`.
+    pub uv1: bool,
+    pub scale: [f32; 2],
+    /// `PS:MacroStrength`: y scales the layer normals.
+    pub strength: [f32; 4],
+    /// `PS:MacroChannelStrength` (red, green, blue, black): the macro normal's weight per layer.
+    pub channel: [f32; 4],
 }
 
 /// Per-layer tints of TerrainPBRFillDeferred, lerped across the layers like their maps and
@@ -496,6 +524,71 @@ pub struct Plan {
     pub vertex_ao: bool,
     /// Power on occlusion: hair's PS:AOPower (HairFillDeferred cb61.x), else 1.
     pub ao_power: f32,
+    /// PlanetPBRFlowFillDeferred: flowing layers, baked as the frame at time 0.
+    pub planet: Option<Planet>,
+}
+
+/// One PlanetPBRFlowFillDeferred layer: its colour (or pack) and normal maps, sampled at
+/// `uv * tiles + flow * phase * amount`, the flow vectors from `flow` at `uv * flow_tiles`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanetLayer {
+    pub map: String,
+    pub normal: Option<String>,
+    pub flow: Option<String>,
+    pub flow_tiles: [f32; 2],
+    pub tiles: [f32; 2],
+    pub amount: f32,
+}
+
+/// PlanetPBRFlowFillDeferred (PS perms 5/15 one layer, D/1D two): layer one, and with
+/// BLENDS=LAYERS_X2 layer two over it by `mask` (HeightMap red); flow phase from `noise` red.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planet {
+    pub layers: [Option<PlanetLayer>; 2],
+    pub noise: Option<String>,
+    pub mask: Option<String>,
+    /// AUTHORED_AS_PACKMAP: maps are pack maps (R specular, G albedo, B roughness).
+    pub packmap: bool,
+    /// `PS:DiffuseColor`, `PS:DiffuseColorTwo`.
+    pub colors: [[f32; 3]; 2],
+    /// `PS:SpecularColor` and `PS:Roughness` (AUTHORED_AS_DIFFUSE).
+    pub specular: [f32; 3],
+    pub roughness: f32,
+}
+
+fn planet(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> Option<Planet> {
+    if !m.get("Shader2").is_some_and(|s| s.ends_with("/PlanetPBRFlowFillDeferred.hlsl")) {
+        return None;
+    }
+    let packmap = m.get("AUTHORING") != Some("AUTHORED_AS_DIFFUSE");
+    let c = |k: &str, d: [f32; 4]| m.color(k).unwrap_or(d);
+    let layer = |suffix: &str, flow_key: &str, tiles_key: &str, amount_key: &str| {
+        let map = tex(&format!("{}{suffix}", if packmap { "PackMap" } else { "DiffuseMap" }))?;
+        let (f, t) = (c(flow_key, [1.0; 4]), c(tiles_key, [1.0; 4]));
+        Some(PlanetLayer {
+            map,
+            normal: tex(&format!("NormalMap{suffix}")),
+            flow: tex(&format!("FlowMap{suffix}")),
+            flow_tiles: [f[0], f[1]],
+            tiles: [t[0], t[1]],
+            amount: m.float(amount_key).unwrap_or(0.0),
+        })
+    };
+    let two = m.get("BLENDS") == Some("LAYERS_X2");
+    let one = layer("", "PS:FlowMapTilesPan", "PS:LayerOneTilesPan", "PS:FlowAmount")?;
+    let rgb = |v: [f32; 4]| [v[0], v[1], v[2]];
+    Some(Planet {
+        layers: [
+            Some(one),
+            two.then(|| layer("1", "PS:FlowMapTwoTilesPan", "PS:LayerTwoTilesPan", "PS:FlowTwoAmount")).flatten(),
+        ],
+        noise: tex("FlowNoise"),
+        mask: two.then(|| tex("HeightMap")).flatten(),
+        packmap,
+        colors: [rgb(c("PS:DiffuseColor", [1.0; 4])), rgb(c("PS:DiffuseColorTwo", [1.0; 4]))],
+        specular: rgb(c("PS:SpecularColor", [0.0; 4])),
+        roughness: m.float("PS:Roughness").unwrap_or(0.5),
+    })
 }
 
 /// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
@@ -595,26 +688,74 @@ impl Plan {
             .then(|| {
                 let slot = |k: usize, s: &str| tex(&format!("Layer_{}_{s}", LAYER[k]));
                 let uv = |key: &str, d: [f32; 4]| m.color(key).unwrap_or(d);
-                let (uv01, uv23) = (uv("PS:LayerUV01", [1.0; 4]), uv("PS:LayerUV23", [1.0; 4]));
                 let inverted = uv("PS:HeightMapsInverted", [0.0; 4]);
+                // The shader samples only the layers LAYERS names: X2 green and blue (green the base),
+                // X3 red, green and blue (red the base), X4 those over black
+                let layers = m.get("LAYERS").unwrap_or_default();
+                let shader = |s: &str| m.get("Shader2").is_some_and(|v| v.ends_with(s));
+                // TerrainFillDeferred (legacy, no pack maps): diffuse always, VS:LayerUV01 = black xy,
+                // red zw, VS:LayerUV23 = green xy, blue zw (VS: o2 = uv * cb10, o3 = uv * cb11)
+                let legacy = shader("/TerrainFillDeferred.hlsl");
+                // TerrainLiteFillDeferred: black, red, green, blue (X2 black and red, X3 to green), each
+                // a PackMap (normal xy, metal, height) and a PackTwoMap (albedo, roughness); the same
+                // UV layout from PS:LayerUV01/23 (PS: uv * cb0, uv * cb1)
+                let lite = shader("/TerrainLiteFillDeferred.hlsl");
+                let used = |k: usize| match (lite, layers) {
+                    (true, "X2") => k < 1,
+                    (true, "X3") => k < 2,
+                    (_, l) => l != "X2" || k > 0,
+                };
+                let basis_normals = legacy && m.get("NORMALS") == Some("OCCLUSION_MAP");
+                let (diffuse_key, normal_key) = match () {
+                    _ if lite => ("PackTwoMap", "PackMap"),
+                    _ if basis_normals => ("DiffuseMap", "OcclusionMap"),
+                    _ => ("DiffuseMap", "NormalMap"),
+                };
+                let (uv01, uv_scale) = if legacy || lite {
+                    let p = if lite { "PS" } else { "VS" };
+                    let (a, b) = (uv(&format!("{p}:LayerUV01"), [1.0; 4]), uv(&format!("{p}:LayerUV23"), [1.0; 4]));
+                    (a, [[a[2], a[3]], [b[0], b[1]], [b[2], b[3]]])
+                } else {
+                    let (a, b) = (uv("PS:LayerUV01", [1.0; 4]), uv("PS:LayerUV23", [1.0; 4]));
+                    (a, [[a[0], a[1]], [a[2], a[3]], [b[0], b[1]]])
+                };
                 let l = Layers {
                     diffuse: std::array::from_fn(|k| {
-                        m.flag(&format!("USE_DIFFUSE_MAP_{}", LAYER[k].to_uppercase()))
-                            .then(|| slot(k, "DiffuseMap"))
-                            .flatten()
+                        (used(k)
+                            && (legacy || lite || m.flag(&format!("USE_DIFFUSE_MAP_{}", LAYER[k].to_uppercase()))))
+                        .then(|| slot(k, diffuse_key))
+                        .flatten()
                     }),
-                    pack: std::array::from_fn(|k| slot(k, "PackMap")),
-                    normal: std::array::from_fn(|k| slot(k, "NormalMap")),
+                    pack: std::array::from_fn(|k| (used(k) && !lite).then(|| slot(k, "PackMap")).flatten()),
+                    normal: std::array::from_fn(|k| used(k).then(|| slot(k, normal_key)).flatten()),
                     height: std::array::from_fn(|k| {
-                        m.flag("HEIGHT_MAP_BLENDING").then(|| slot(k, "HeightMap")).flatten()
+                        (used(k) && m.flag("HEIGHT_MAP_BLENDING")).then(|| slot(k, "HeightMap")).flatten()
                     }),
-                    uv_scale: [[uv01[0], uv01[1]], [uv01[2], uv01[3]], [uv23[0], uv23[1]]],
+                    uv_scale,
                     blending: std::array::from_fn(|k| {
                         m.float(&format!("PS:BlendingConstant{}", k + 1)).unwrap_or(0.5)
                     }),
                     inverted: [inverted[0], inverted[1], inverted[2]],
                     tints: layer_tints(m),
                     gradient: gradient_tint(m, slot(2, "HeightMap")),
+                    black: ((legacy && layers == "X4") || lite)
+                        .then(|| tex(&format!("Layer_Black_{diffuse_key}")))
+                        .flatten()
+                        .map(|d| (d, tex(&format!("Layer_Black_{normal_key}")), [uv01[0], uv01[1]])),
+                    basis_normals,
+                    lite,
+                    default_roughness: if legacy { 1.0 } else { 0.5 },
+                    macro_normal: (lite && m.flag("TERRAIN_MACRO")).then(|| tex("TerrainMacroMap")).flatten().map(|t| {
+                        let s = uv("VS:MacroUvScale", [1.0; 4]);
+                        let ms = uv("PS:MacroStrength", [1.0; 4]);
+                        MacroNormal {
+                            map: t,
+                            uv1: uv("VS:MacroUvChannel", [1.0; 4])[0] != 0.0,
+                            scale: [s[0], s[1]],
+                            strength: ms,
+                            channel: uv("PS:MacroChannelStrength", [1.0; 4]),
+                        }
+                    }),
                 };
                 (l.diffuse.iter().chain(&l.pack).any(Option::is_some)).then_some(l)
             })
@@ -671,9 +812,10 @@ impl Plan {
             {
                 albedo = Source::Channel(t, 1);
             }
-            // HairFillDeferred's DiffuseMap is its only colour map, not a layer
+            // HairFillDeferred's DiffuseMap is its only colour map, not a layer; layered materials
+            // bake their blend over UV1, so this texture only stands in without UV1
             let hair = m.get("Shader2").is_some_and(|s| s.ends_with("/HairFillDeferred.hlsl"));
-            if albedo != Source::Constant(1.0) && !hair {
+            if albedo != Source::Constant(1.0) && !hair && layers.is_none() && planet(m, &tex).is_none() {
                 unsupported.push("environment layers (first layer only)".into());
             }
             normal = normal.or_else(|| {
@@ -871,6 +1013,7 @@ impl Plan {
             layers,
             char_x4,
             pbr_detail,
+            planet: planet(m, &tex),
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: liquid
