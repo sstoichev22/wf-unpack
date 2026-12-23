@@ -599,14 +599,21 @@ impl Texture {
     }
 }
 
-/// An 8-bit RGBA image of `width` x `height` pixels as PNG bytes.
+/// An 8-bit RGBA image of `width` x `height` pixels as PNG bytes (written as RGB when fully opaque).
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    let (px, _) = rgba.as_chunks::<4>();
+    let opaque = px.iter().all(|p| p[3] == 255);
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, width, height);
-    enc.set_color(png::ColorType::Rgba);
+    enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header()?;
-    writer.write_image_data(rgba)?;
+    if opaque {
+        let rgb: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        writer.write_image_data(&rgb)?;
+    } else {
+        writer.write_image_data(rgba)?;
+    }
     writer.finish()?;
     Ok(out)
 }
@@ -615,6 +622,13 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::header::tests::build;
+
+    #[test]
+    fn encode_png_drops_alpha_only_when_opaque() {
+        // PNG IHDR colour type is byte 25: 2 = RGB, 6 = RGBA.
+        assert_eq!(encode_png(1, 2, &[1, 2, 3, 255, 4, 5, 6, 255]).unwrap()[25], 2);
+        assert_eq!(encode_png(1, 2, &[1, 2, 3, 255, 4, 5, 6, 254]).unwrap()[25], 6);
+    }
 
     fn header(format: u8, width: u16, height: u16, kind: u32) -> TextureHeader {
         let levels = (16 - width.max(height).leading_zeros()) as u8;
