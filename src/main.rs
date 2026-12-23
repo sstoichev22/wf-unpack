@@ -1016,6 +1016,9 @@ fn auto_materials(
             if let Some(img) = img {
                 let file = format!("{}_{suffix}.png", stems[path.as_str()]);
                 fs::write(out.join(&file), img.to_png()?)?;
+                if slot == gltf::Slot::MetallicRoughness && baked.occlusion {
+                    mat.images.push((gltf::Slot::Occlusion, file.clone()));
+                }
                 mat.images.push((slot, file));
             }
         }
@@ -1076,7 +1079,13 @@ fn describe_plan(plan: &Plan) -> String {
     let short = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     format!(
         "albedo {}, tint {}, roughness {}, {} {}, normal {}, emissive {}{}",
-        if plan.char_x4.is_some() { "X4 layer blend".into() } else { describe(&plan.albedo) },
+        if plan.char_x4.is_some() {
+            "X4 layer blend".into()
+        } else if plan.pbr_detail.is_some() {
+            "PBRDetail layers".into()
+        } else {
+            describe(&plan.albedo)
+        },
         plan.tint.as_ref().map_or("none".into(), |t| format!(
             "{}{}{}",
             short(&t.mask),
@@ -1713,13 +1722,14 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
             };
             let base = match (&plan.albedo, &plan.tint) {
                 _ if plan.char_x4.is_some() => "X4 tileable layer blend + tint mask",
+                _ if plan.pbr_detail.is_some() => "pack map + tileable detail layers + tint quadrants",
                 (Source::Rgb(_), _) => "diffuse texture",
                 (Source::Channel(..), Some(_)) => "pack map albedo + tint mask",
                 (Source::Channel(..), None) => "pack map albedo, untinted",
                 (Source::Constant(_), Some(_)) => "constant colour + tint mask",
                 (Source::Constant(_), None) => "constant colour only",
             };
-            all_textured &= !matches!(plan.albedo, Source::Constant(_)) || plan.char_x4.is_some();
+            all_textured &= !matches!(plan.albedo, Source::Constant(_)) || plan.char_x4.is_some() || plan.pbr_detail.is_some();
             note(format!("base colour: {base}"), &path);
             note(
                 format!(
