@@ -1028,22 +1028,8 @@ fn auto_materials(
         mat.vertex_tints = plan.vertex_tints.clone();
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
-            let g = geometry;
-            let corner = |i: u32| {
-                let i = i as usize;
-                pbr::LayerVertex {
-                    uv0: g.uv0.get(i).copied().unwrap_or_default(),
-                    uv1: g.uv1.get(i).copied().unwrap_or_default(),
-                    color: g.colors.get(i).copied().unwrap_or_default(),
-                }
-            };
-            let triangles: Vec<[pbr::LayerVertex; 3]> = g
-                .primitives
-                .iter()
-                .filter(|p| resolved.get(p.mesh) == Some(path))
-                .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
-                .collect();
-            match baker.bake_layers(&plan, &triangles)? {
+            let triangles = pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path));
+            match baker.bake_layers(&plan, &triangles, 4096)? {
                 Some(b) => {
                     let stem = &stems[path.as_str()];
                     mat.images.retain(|(s, _)| *s == gltf::Slot::Emissive);
@@ -1053,7 +1039,9 @@ fn auto_materials(
                         (gltf::Slot::Normal, "normal", b.normal.as_ref()),
                     ] {
                         if let Some(img) = img {
-                            let file = format!("{stem}_{suffix}.png");
+                            // The bake follows this model's UV1, so models sharing a folder must not share it
+                            let model = material::output_stem(model_path.trim_end_matches(".fbx"));
+                            let file = format!("{model}_{stem}_{suffix}.png");
                             fs::write(out.join(&file), img.to_png()?)?;
                             mat.images.push((slot, file));
                         }
