@@ -528,6 +528,8 @@ pub struct Plan {
     /// `SKIN_ALBEDO=HEMO_MELANIN` (SkinDetailFillDeferred 12401): the albedo source is `TX:HemoMap`;
     /// see [`Hemo`].
     pub hemo: Option<Hemo>,
+    /// `DETAILING=LUT_TINT` (PBRVegetationFillDeferred 20009131008013): see [`LutTint`].
+    pub lut_tint: Option<LutTint>,
     /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
     /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
     pub vertex_tints: Option<VertexTints>,
@@ -637,6 +639,22 @@ pub struct EyeTint {
     pub iris_radius: f32,
     pub specular: [f32; 3],
 }
+
+/// PBRVegetationFillDeferred `LUT_TINT`: u = saturate((mask.r - 0.5) LutSpread + LutCenter) picks a
+/// colour from the level's vegetation LUT (row 0); albedo ×= 2 lerp(0.5, lut, mask.g LutStrength).
+/// The per-pivot random shift (LutPivotRandomness) is taken at its mean, 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LutTint {
+    pub mask: String,
+    pub lut: String,
+    pub center: f32,
+    pub spread: f32,
+    pub strength: f32,
+}
+
+/// Duviri's default `vegetationTintLUT` (DuviriPostProcessLevelInfo, also Zariman's).
+/// shortcut: one LUT for every level; the mood LUTs (Angry, Happy, ...) swap at runtime.
+pub const VEGETATION_LUT: &str = "/Lotus/Objects/Duviri/Textures/DUVxForestCalmLUT_d.png";
 
 /// SkinDetailFillDeferred `SKIN_ALBEDO=HEMO_MELANIN`: skin colour from Beer-Lambert absorption of
 /// haemoglobin (HemoMap red) and melanin (green), with veins (blue) mixed into the haemoglobin colour.
@@ -1100,6 +1118,7 @@ impl Plan {
                 unsupported.push("iridescent reflection (view-dependent)".into());
                 None
             }
+            Some("LUT_TINT") if tex("ColorMaskMap").is_some() && exists(VEGETATION_LUT) => None,
             Some(other) if other != "NONE" => {
                 unsupported.push(format!("DETAILING={other}"));
                 None
@@ -1204,6 +1223,16 @@ impl Plan {
             detail_diffuse,
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
+            lut_tint: (m.get("DETAILING") == Some("LUT_TINT") && exists(VEGETATION_LUT))
+                .then(|| tex("ColorMaskMap"))
+                .flatten()
+                .map(|mask| LutTint {
+                    mask,
+                    lut: VEGETATION_LUT.into(),
+                    center: m.float("PS:LutCenter").unwrap_or(0.5),
+                    spread: m.float("PS:LutSpread").unwrap_or(1.0),
+                    strength: m.float("PS:LutStrength").unwrap_or(1.0),
+                }),
             hemo: hemo_map.is_some().then(|| {
                 let c = |k: &str, d: [f32; 4]| m.color(k).unwrap_or(d);
                 let rgb = |v: [f32; 4]| [v[0], v[1], v[2]];
@@ -1443,6 +1472,16 @@ mod plan_tests {
                 .map(|(k, v)| (k.to_string(), (v.to_string(), "/Lotus/W/Mat".to_string())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn lut_tint_reads_the_colour_mask_and_the_vegetation_lut() {
+        let m = material(&[("DETAILING", "LUT_TINT"), ("TX:ColorMaskMap", "M.png"), ("PS:LutCenter", "0.375")]);
+        let l = Plan::new(&m, |_| true).lut_tint.unwrap();
+        assert_eq!((l.lut.as_str(), l.center, l.spread), (VEGETATION_LUT, 0.375, 1.0));
+        assert!(Plan::new(&m, |_| true).unsupported.is_empty());
+        // Without the LUT in the install it stays unsupported
+        assert!(Plan::new(&m, |t| t != VEGETATION_LUT).lut_tint.is_none());
     }
 
     #[test]

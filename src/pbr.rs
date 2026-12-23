@@ -1050,6 +1050,10 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages, cache: &mut TextureCach
         )),
         _ => None,
     };
+    let lut_tint = match &plan.lut_tint {
+        Some(l) => Some((l, loader.get(&l.mask)?, loader.get(&l.lut)?)),
+        None => None,
+    };
     let rough_img = loader.source(&plan.roughness)?;
     let metal_img = loader.source(&plan.metalness)?;
     let metal_at = |x: u32, y: u32, w: u32, h: u32| -> f32 {
@@ -1124,6 +1128,13 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages, cache: &mut TextureCach
                     if let Some(e) = &plan.eye_tint {
                         let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
                         c_lin = eye_texel(e, uv, a_lin);
+                    }
+                    if let Some((l, mask, lut)) = &lut_tint {
+                        let m = mask.sample(x, y, w, h).map(|v| f32::from(v) / 255.0);
+                        let u = ((m[0] - 0.5) * l.spread + l.center).clamp(0.0, 1.0);
+                        let s = m[1] * l.strength;
+                        let c = sample_wrap(lut, u.min(0.999), 0.0);
+                        c_lin = std::array::from_fn(|k| c_lin[k] * 2.0 * (0.5 + s * (srgb_u8_to_linear(c[k]) - 0.5)));
                     }
                     if let Some(hm) = &plan.hemo {
                         // HemoMap is data: undo the sRGB decode that gave a_lin
@@ -1751,6 +1762,7 @@ mod tests {
             hair_details: None,
             eye_tint: None,
             hemo: None,
+            lut_tint: None,
             vertex_tints: None,
             layers: None,
             char_x4: None,
