@@ -745,6 +745,9 @@ impl Plan {
         let arch = crate::envbake::Arch::from_material(m);
         if arch.is_some() {
             unsupported.retain(|u| !u.starts_with("environment layers"));
+            if m.get("DETAILING").is_some_and(|d| d.starts_with("TINT_MASK")) {
+                unsupported.push("architectural tint mask over the UV1 layers".into());
+            }
         }
         let blend = crate::envbake::Blend::from_material(m);
         if blend.is_some() {

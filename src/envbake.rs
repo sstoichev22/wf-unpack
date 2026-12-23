@@ -66,7 +66,10 @@ pub struct Arch {
 impl Arch {
     pub fn from_material(m: &Material) -> Option<Arch> {
         let family = m.props.iter().any(|(k, (v, _))| k.starts_with("Shader") && v.ends_with("/ArchitecturalFillDeferred.hlsl"));
-        if !family || m.get("DETAILING") != Some("VERTEX_TINT_STACK") {
+        // Other DETAILING modes tint by a mask texture, not the vertex stack: the layers are
+        // baked untinted (0.5 everywhere) and the mask is left out
+        let stack = m.get("DETAILING") == Some("VERTEX_TINT_STACK");
+        if !family || (!stack && m.texture("UvOnePackMap").is_none()) {
             return None;
         }
         let c = |k: &str, d: [f32; 4]| m.color(&format!("PS:{k}")).or_else(|| m.color(&format!("VS:{k}"))).unwrap_or(d);
@@ -102,13 +105,13 @@ impl Arch {
             trim_normal_blend: f("TrimSheetNormalBlend", 1.0),
             detail_params: c("DetailMapParams", [1.0; 4]),
             detail_strength: { let v = c("DetailChannelStrength", [1.0; 4]); [v[0], v[1]] },
-            tints: [
+            tints: if !stack { [[0.5; 3]; 5] } else { [
                 rgb(vs("BaseTintColor", [0.5; 4])),
                 rgb(vs("TintColor0", d[0])),
                 rgb(vs("TintColor1", d[1])),
                 rgb(vs("TintColor2", d[2])),
                 rgb(vs("TintColor3", d[3])),
-            ],
+            ] },
             multipliers: [vs("RoughnessMultiplier", [1.0; 4]), vs("SpecularMultiplier", [1.0; 4]), vs("DetailLayerMultiplier", [1.0; 4])],
             emissive: rgb(c("EmissiveTintColor", [0.0; 4])),
         })

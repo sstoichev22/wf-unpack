@@ -1092,7 +1092,7 @@ fn auto_materials(
                 .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
                 .collect();
             let (baked, what) = match (&plan.arch, &plan.blend) {
-                (Some(arch), _) => (wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)?, "vertex tint stack"),
+                (Some(arch), _) => (wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)?, "architectural layers"),
                 (_, Some(blend)) => (wf_unpack::envbake::bake_blend(blend, &mut baker.textures, &triangles)?, "pack map blend"),
                 _ => match &plan.rock {
                     Some(rock) => (wf_unpack::envbake::bake_rock(rock, &mut baker.textures, &triangles)?, "rock detail blend"),
