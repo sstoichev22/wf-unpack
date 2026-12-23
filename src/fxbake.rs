@@ -96,7 +96,12 @@ impl Fx {
             _ => FxBlend::Alpha,
         };
         let (tint, unlit) = (vec(m, "PS:TintColor", [1.0; 4]), f("PS:UnlitAtten", 1.0));
-        if shader("/CombinerFXFill.hlsl") {
+        // CorpusShipScreens (permutations D, 5, ADD_THREE 4D/6D/7D) is the same sum seen head-on:
+        // DiffuseMap Scalar1 + SecondaryMap Scalar2 (+ ThirdMap at uv0 PanScaleThird.zw Scalar3)
+        // times TintColor UnlitAtten; its view-direction smear vanishes head-on, and the fresnel,
+        // ripples and panned NoiseMap flicker are view/time dependent and left out
+        let screens = shader("/CorpusShipScreens.hlsl") && m.get("COMBINER_OP") != Some("SIGIL_EFFECT");
+        if shader("/CombinerFXFill.hlsl") || screens {
             // Vertex shader (permutation 0): uv = (uv0 + uvShears uv0.yx) uvScales + Pan t + uvOffsets
             let (scales, offsets) = (vec(m, "VS:uvScales", [1.0; 4]), vec(m, "VS:uvOffsets", [0.0; 4]));
             let squash = vec(m, "PS:CompressionSwitch", [0.0; 4]);
