@@ -113,6 +113,8 @@ pub const KIND_SKINNED: u16 = 281;
 pub const KIND_LEVEL_PACKED: u16 = 105;
 /// Level geometry with float positions, all in `B.` (`N_c.fbx`, CSG zones).
 pub const KIND_LEVEL_FLOAT: u16 = 109;
+/// Deformable (`_dcm.fbx`) meshes: a type 102 layout followed by soft-body data.
+pub const KIND_DEFORMABLE: u16 = 108;
 pub const VERTEX_SIZE: usize = 24;
 /// Type 109 vertices have float positions.
 pub const FLOAT_VERTEX_SIZE: usize = 32;
@@ -279,7 +281,7 @@ impl ModelHeader {
         ensure!(
             matches!(
                 common.kind,
-                KIND_STATIC | KIND_SKINNED | KIND_LEVEL_PACKED | KIND_LEVEL_FLOAT
+                KIND_STATIC | KIND_SKINNED | KIND_LEVEL_PACKED | KIND_LEVEL_FLOAT | KIND_DEFORMABLE
             ),
             "model type {} is not supported (only {KIND_STATIC}, {KIND_SKINNED}, {KIND_LEVEL_PACKED} and {KIND_LEVEL_FLOAT})",
             common.kind
@@ -316,7 +318,7 @@ impl ModelHeader {
             meshes = read_meshes(&mut r)?;
             material_paths = read_material_paths(&mut r)?;
             skeleton = None;
-        } else if common.kind == KIND_STATIC || common.kind == KIND_LEVEL_PACKED {
+        } else if common.kind == KIND_STATIC || common.kind == KIND_LEVEL_PACKED || common.kind == KIND_DEFORMABLE {
             r.skip(0x28)?;
             bounds_min = r.f32x4()?;
             bounds_max = r.f32x4()?;
@@ -408,6 +410,13 @@ impl ModelHeader {
             body_vertex_count <= vertex_count && body_index_count <= index_count,
             "B. counts {body_vertex_count}/{body_index_count} exceed the totals {vertex_count}/{index_count}"
         );
+        if common.kind == KIND_DEFORMABLE {
+            // shortcut: the deformation (soft-body) block after the mesh table is not decoded; the render mesh is read as type 102
+            r.rest();
+            return Ok(ModelHeader { common, bounds_min, bounds_max, vertex_count, index_count, morph_count, bone_count,
+                body_vertex_count, body_index_count, meshes, physx_lens: Vec::new(), physx_shapes: Vec::new(),
+                messages: Vec::new(), skeleton, material_paths });
+        }
         if common.kind != KIND_SKINNED {
             skip_physics_ref(&mut r, level_mesh)?;
         }
@@ -1055,8 +1064,11 @@ impl Model {
         );
         let physx: usize = header.physx_lens.iter().map(|&l| l as usize).sum();
         // A few type 102 models use the 32-byte float vertex of type 109; told apart by size
+        // Deformable meshes follow each block of 24-byte vertices with an 8-byte per-vertex stream (not decoded)
+        let stream = if header.common.kind == KIND_DEFORMABLE { 8 } else { 0 };
         let float_positions = header.common.kind == KIND_LEVEL_FLOAT
-            || (header.skeleton.is_none()
+            || (stream == 0
+                && header.skeleton.is_none()
                 && full.len() == fv * FLOAT_VERTEX_SIZE + fi * 2
                 && full.len() != fv * VERTEX_SIZE + fi * 2
                 && body.len() >= physx + 2 + bv * FLOAT_VERTEX_SIZE + bi * 2);
@@ -1098,7 +1110,7 @@ impl Model {
         let (morph_len, tail_len) = if header.skeleton.is_some() {
             (morph_len, 0)
         } else {
-            (0, morph_len)
+            (bv * stream, morph_len)
         };
         let mut expected_body = physx + 2 + skel_len + bv * vsize + morph_len + bi * 2 + tail_len;
         // The skeleton block holds zero or more pose sets (bones*40 + bones*4 + a short tail;
@@ -1126,7 +1138,7 @@ impl Model {
             expected_body += extra;
             physx += extra;
         }
-        let expected_full = fv * vsize + fi * 2;
+        let expected_full = fv * (vsize + stream) + fi * 2;
         if header.morph_count > 0 && (body.len(), full.len()) != (expected_body, expected_full) {
             bail!(
                 "models with morph targets are not supported ({} morphs)",
@@ -1150,6 +1162,7 @@ impl Model {
         let (body_verts, rest) = body.split_at(bv * vsize);
         let body_idx = &rest[morph_len..rest.len() - tail_len];
         let (full_verts, full_idx) = full.split_at(fv * vsize);
+        let full_idx = &full_idx[fv * stream..];
         let decode = |v: &[u8]| {
             if header.skeleton.is_some() {
                 decode_skinned_vertex(v, scale)
