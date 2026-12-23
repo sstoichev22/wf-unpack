@@ -438,6 +438,8 @@ pub struct CharX4 {
     pub macro_roughness: bool,
     /// `PS:CurvatureStrength` (0 with `VERTEX_AO`): occlusion is lerp(1, details blue, this).
     pub curvature: f32,
+    /// Tileable layers over black: 1 for LAYERS=X1, 2 for X2, else 3 (red, green, blue).
+    pub layers: usize,
     /// OPACITY: TX:OpacityMask red, clipped at AlphaTestValue (permutation 43634B, t12 vs cb0[65].x).
     pub opacity: Option<String>,
 }
@@ -664,12 +666,19 @@ impl Plan {
         // PBRFillDeferred without a pack map (permutation 11) samples only TX:DiffuseMap (t4) as
         // the albedo, whatever DIFFUSE_MAP says
         let plain_pbr = packmap.is_none() && m.get("PACKMAP").is_none_or(|v| v == "NONE") && family("/PBRFillDeferred.hlsl");
-        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr || (effects && m.flag("USE_DIFFUSE_MAP")))
+        // SkinFillB / SkinDetailFill always sample TX:DiffuseMap (t0) rgb (permutation 4000003);
+        // SkinFillB DETAILING=PACKED_TEXTURE* packs it instead: G albedo, A tint quadrants (8281041)
+        let skin = family("/SkinFillBDeferred.hlsl") || family("/SkinDetailFillDeferred.hlsl");
+        let skin_packed = skin && m.get("DETAILING").is_some_and(|d| d.starts_with("PACKED_TEXTURE"));
+        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr || (effects && m.flag("USE_DIFFUSE_MAP")) || skin)
             .then(|| tex("DiffuseMap"))
             .flatten()
-            .map(Source::Rgb)
+            .map(|t| if skin_packed { Source::Channel(t, 1) } else { Source::Rgb(t) })
             .or_else(|| from_pack(1))
             .unwrap_or(Source::Constant(1.0));
+        if skin && m.get("SKIN_ALBEDO") == Some("HEMO_MELANIN") {
+            unsupported.push("SKIN_ALBEDO=HEMO_MELANIN (skin tone from haemoglobin/melanin maps)".into());
+        }
         let roughness = m
             .flag("ROUGHNESS_MAP")
             .then(|| tex("RoughnessMap"))
@@ -685,7 +694,10 @@ impl Plan {
             .or_else(|| from_pack(0))
             .unwrap_or(Source::Constant(0.0));
         // CharacterPBRDetail layering, X3 (Sentients) or X4: tileable layers picked by a character tint mask
-        let char_layers = matches!(m.get("LAYERS"), Some("X3" | "X4"))
+        // CharacterFillDeferred also has X1 (black + red) and X2 (+ green), e.g. permutation 420B
+        let char_fill_x12 = matches!(m.get("LAYERS"), Some("X1" | "X2"))
+            && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterFillDeferred.hlsl"));
+        let char_layers = (char_fill_x12 || matches!(m.get("LAYERS"), Some("X3" | "X4")))
             && ["CharacterTintMask", "DetailsAoMap", "MacroPackMap"]
                 .iter()
                 .any(|k| tex(k).is_some());
@@ -948,6 +960,20 @@ impl Plan {
             // TintMask's RGBA like TINT_MASK (permutation 180C8001)
             Some("TINT_MASK" | "TINT_MASK_LIGHTMAP") => tint_from(tex("TintMask"), MaskLayout::Channels),
             Some("HAIR_DETAILS" | "EYE_TINT") => None,
+            // SkinFillB 8281041: 2 x lerp(0.5, TintColor0..3) by DiffuseMap alpha quadrants at
+            // frac(UV x UvScale) x 0.5, unset colours neutral (0.5)
+            Some(d) if skin_packed => {
+                if d != "PACKED_TEXTURE" {
+                    unsupported.push(format!("DETAILING={d} (vertex-height detail layer)"));
+                }
+                tex("DiffuseMap").map(|mask| Tint {
+                    mask,
+                    layout: MaskLayout::PackAlphaQuadrants,
+                    colors: std::array::from_fn(|i| m.color(&format!("PS:TintColor{i}")).unwrap_or([0.5; 4])),
+                    base: [0.5; 3],
+                    default_colors: false,
+                })
+            }
             Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND" | "TINT_MASK_PACKMAP") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
                 if m.get("DETAILING") == Some("TINT_MASK_PACKMAP") {
@@ -1018,7 +1044,7 @@ impl Plan {
         // Pack and normal maps at UV0 x PS:UvScale.xy: SnowFillDeferred (permutation 405, + time
         // PS:UvPan) and PBRFillDeferred UV_TILE=1 (suffix bit 0x04, after adding VS:UvOffset)
         let scale = m.color("PS:UvScale").map(|c| [c[0], c[1]]);
-        let uv_transform = if snow || effects || ice {
+        let uv_transform = if snow || effects || ice || skin_packed {
             scale.map(|s| (s, [0.0; 2]))
         } else if family("/PBRFillDeferred.hlsl") && m.flag("UV_TILE") && blend.is_none() && tint.is_none() {
             let o = m.color("VS:UvOffset").unwrap_or([0.0; 4]);
@@ -1163,6 +1189,11 @@ fn char_x4(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> CharX4 {
         // VERTEX_AO takes occlusion from the vertex colour alpha instead (permutation 3346C3)
         curvature: if m.flag("VERTEX_AO") { 0.0 } else { f("CurvatureStrength", 0.0) },
         opacity: m.flag("OPACITY").then(|| tex("OpacityMask")).flatten(),
+        layers: match m.get("LAYERS") {
+            Some("X1") => 1,
+            Some("X2") => 2,
+            _ => 3,
+        },
     }
 }
 
@@ -1287,6 +1318,28 @@ mod plan_tests {
                 .map(|(k, v)| (k.to_string(), (v.to_string(), "/Lotus/W/Mat".to_string())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn skin_fill_b_packed_and_plain() {
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/SkinFillBDeferred.hlsl"),
+            ("DETAILING", "PACKED_TEXTURE_BLEND"),
+            ("TX:DiffuseMap", "D.png"),
+            ("PS:UvScale", "{2,2,1,1}"),
+            ("PS:TintColor3", "{0.6,0.6,0.6,0.5}"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.albedo, Source::Channel("/Lotus/W/D.png".into(), 1));
+        let t = plan.tint.expect("quadrant tint");
+        assert_eq!(t.layout, MaskLayout::PackAlphaQuadrants);
+        assert_eq!((t.colors[0], t.colors[3][0]), ([0.5; 4], 0.6));
+        assert_eq!(plan.uv_transform, Some(([2.0, 2.0], [0.0, 0.0])));
+        assert!(plan.unsupported.iter().all(|u| !u.starts_with("environment")));
+        let m = material(&[("Shader2", "/EE/Shaders/Deferred/SkinDetailFillDeferred.hlsl"), ("TX:DiffuseMap", "D.png")]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.albedo, Source::Rgb("/Lotus/W/D.png".into()));
+        assert!(plan.unsupported.is_empty() && plan.tint.is_none());
     }
 
     #[test]
