@@ -45,8 +45,8 @@ pub struct Scene {
     /// Joints and weights, empty for static models.
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
-    /// Per-vertex paint (see [`crate::model::Vertex::paint`]); may be empty.
-    pub paint: Vec<u16>,
+    /// Per-vertex colour (see [`crate::model::Vertex::color`]); may be empty.
+    pub colors: Vec<[u8; 4]>,
     pub primitives: Vec<Primitive>,
     pub skin: Option<SceneSkin>,
     pub bounds: ([f32; 3], [f32; 3]),
@@ -168,10 +168,10 @@ impl Scene {
     ) {
         let base = self.positions.len();
         // Only the attributes the scene already carries for every vertex are extended
-        if !child.paint.is_empty() {
-            self.paint.resize(base, 0);
+        if !child.colors.is_empty() {
+            self.colors.resize(base, [0; 4]);
         }
-        let paint = self.paint.len() == base && !(self.paint.is_empty() && child.paint.is_empty());
+        let colors = self.colors.len() == base && !(self.colors.is_empty() && child.colors.is_empty());
         let (normals, tangents, uv0, uv1) = (
             self.normals.len() == base,
             self.tangents.len() == base,
@@ -205,8 +205,8 @@ impl Scene {
             if uv1 {
                 self.uv1.push(child.uv1.get(i).copied().unwrap_or_default());
             }
-            if paint {
-                self.paint.push(child.paint.get(i).copied().unwrap_or_default());
+            if colors {
+                self.colors.push(child.colors.get(i).copied().unwrap_or_default());
             }
             let (j, w) = skin_of(i);
             self.joints.push(j);
@@ -374,7 +374,7 @@ pub fn prepare(model: &Model, lod: usize, mirror_x: bool) -> Result<Scene> {
         tangents,
         uv0: v.iter().map(|v| v.uv0).collect(),
         uv1: v.iter().map(|v| v.uv1).collect(),
-        paint: v.iter().map(|v| v.paint).collect(),
+        colors: v.iter().map(|v| v.color).collect(),
         joints: if skinned {
             v.iter().map(|v| v.joints).collect()
         } else {
@@ -403,7 +403,7 @@ mod tests {
             tangents: Vec::new(),
             uv0: Vec::new(),
             uv1: Vec::new(),
-            paint: Vec::new(),
+            colors: Vec::new(),
             joints: vec![[0; 4]; n],
             weights: vec![[1.0, 0.0, 0.0, 0.0]; n],
             primitives: vec![Primitive {

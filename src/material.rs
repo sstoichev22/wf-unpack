@@ -168,13 +168,32 @@ pub enum Source {
     Constant(f32),
 }
 
-/// Per-vertex tints of the tint-stack materials, picked by [`crate::model::Vertex::paint`].
+/// Per-vertex tints of the tint-stack materials, picked by [`crate::model::Vertex::color`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexTints {
     /// VERTEX_ALPHA_TINT_STACK (low byte, fifths) rather than VERTEX_TINT_STACK (high byte, tenths).
     pub alpha: bool,
     /// Linear colour multipliers, one per layer.
     pub colors: Vec<[f32; 3]>,
+}
+
+/// LAYERS=X3 (TerrainPBRFillDeferred): three tileable layers, red, green and blue, blended by the
+/// vertex colour's G and B (see [`crate::model::Vertex::color`]); red is the base.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layers {
+    /// Per layer: the diffuse map (when USE_DIFFUSE_MAP_<layer>), else the pack map's G is grey albedo.
+    pub diffuse: [Option<String>; 3],
+    /// Pack maps: R metal (or specular), G grey albedo, B roughness.
+    pub pack: [Option<String>; 3],
+    pub normal: [Option<String>; 3],
+    /// Height maps sharpen the green and blue blends (HEIGHT_MAP_BLENDING).
+    pub height: [Option<String>; 3],
+    /// `PS:LayerUV01` (red xy, green zw) and `PS:LayerUV23` (blue xy): UV0 tiling per layer.
+    pub uv_scale: [[f32; 2]; 3],
+    /// `PS:BlendingConstant1-3`.
+    pub blending: [f32; 3],
+    /// `PS:HeightMapsInverted`.
+    pub inverted: [f32; 3],
 }
 
 /// Where the four tint mask layers are stored.
@@ -233,6 +252,9 @@ pub struct Plan {
     /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
     /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
     pub vertex_tints: Option<VertexTints>,
+    /// LAYERS=X3 blending, baked over the second UV set when the mesh has one; `albedo` and
+    /// `normal` then hold the red layer alone, for previews without geometry.
+    pub layers: Option<Layers>,
 }
 
 impl Plan {
@@ -288,15 +310,47 @@ impl Plan {
             || (char_layers && m.get("NORMALS").is_none()))
         .then(|| tex("NormalMap"))
         .flatten();
+        const LAYER: [&str; 3] = ["Red", "Green", "Blue"];
+        let layers = (!char_layers && m.get("LAYERS").is_some())
+            .then(|| {
+                let slot = |k: usize, s: &str| tex(&format!("Layer_{}_{s}", LAYER[k]));
+                let uv = |key: &str, d: [f32; 4]| m.color(key).unwrap_or(d);
+                let (uv01, uv23) = (uv("PS:LayerUV01", [1.0; 4]), uv("PS:LayerUV23", [1.0; 4]));
+                let inverted = uv("PS:HeightMapsInverted", [0.0; 4]);
+                let l = Layers {
+                    diffuse: std::array::from_fn(|k| {
+                        m.flag(&format!("USE_DIFFUSE_MAP_{}", LAYER[k].to_uppercase()))
+                            .then(|| slot(k, "DiffuseMap"))
+                            .flatten()
+                    }),
+                    pack: std::array::from_fn(|k| slot(k, "PackMap")),
+                    normal: std::array::from_fn(|k| slot(k, "NormalMap")),
+                    height: std::array::from_fn(|k| {
+                        m.flag("HEIGHT_MAP_BLENDING").then(|| slot(k, "HeightMap")).flatten()
+                    }),
+                    uv_scale: [[uv01[0], uv01[1]], [uv01[2], uv01[3]], [uv23[0], uv23[1]]],
+                    blending: std::array::from_fn(|k| {
+                        m.float(&format!("PS:BlendingConstant{}", k + 1)).unwrap_or(0.5)
+                    }),
+                    inverted: [inverted[0], inverted[1], inverted[2]],
+                };
+                (l.diffuse.iter().chain(&l.pack).any(Option::is_some)).then_some(l)
+            })
+            .flatten();
         if albedo == Source::Constant(1.0) && m.get("LAYERS").is_some() {
-            // Layered (terrain-like) materials blend up to three layers by vertex colour; use the first
+            // Without geometry (or a second UV set) the red layer stands for the blend
             if let Some(t) = tex("Layer_Red_DiffuseMap").or_else(|| tex("Layer_Green_DiffuseMap")) {
                 albedo = Source::Rgb(t);
                 normal = normal
                     .or_else(|| tex("Layer_Red_NormalMap"))
                     .or_else(|| tex("Layer_Green_NormalMap"));
-                unsupported.push("layer blending (first layer only)".into());
+                if layers.is_none() {
+                    unsupported.push("layer blending (first layer only)".into());
+                }
             }
+        }
+        if layers.is_some() && m.get("GRADIENT_TINTS").is_some_and(|g| g != "NONE") {
+            unsupported.push("gradient tints".into());
         }
         // Environment fallback (rock / structural / blend shaders): first usable colour texture we know the layout of.
         // shortcut: ignores tiling scale and layer blending, so tileable detail maps show at 1x; fine for previews.
@@ -450,6 +504,7 @@ impl Plan {
         Plan {
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             vertex_tints,
+            layers,
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: m

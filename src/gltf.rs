@@ -36,6 +36,8 @@ pub struct Material {
     pub alpha_mask: bool,
     /// Tint-stack materials: the per-vertex tints, written as COLOR_0.
     pub vertex_tints: Option<crate::material::VertexTints>,
+    /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
+    pub layered: bool,
 }
 
 impl Material {
@@ -50,27 +52,28 @@ impl Material {
             emissive_strength: 1.0,
             alpha_mask: false,
             vertex_tints: None,
+            layered: false,
         }
     }
 }
 
 /// COLOR_0 for scenes using VERTEX_TINT_STACK materials: each vertex of such a primitive gets its
-/// stack layer's tint (see [`crate::model::Vertex::paint`]; the last layer for anything above); white elsewhere.
+/// stack layer's tint (see [`crate::model::Vertex::color`]; the last layer for anything above); white elsewhere.
 /// glTF colours stop at 1, so a tint that brightens is clamped.
 fn vertex_colors(scene: &Scene, materials: &[Material]) -> Option<Vec<[f32; 3]>> {
     let n = scene.positions.len();
-    if scene.paint.len() != n || !scene.primitives.iter().any(|p| materials.get(p.mesh).is_some_and(|m| m.vertex_tints.is_some())) {
+    if scene.colors.len() != n || !scene.primitives.iter().any(|p| materials.get(p.mesh).is_some_and(|m| m.vertex_tints.is_some())) {
         return None;
     }
     let mut colors = vec![[1.0; 3]; n];
     for p in &scene.primitives {
         if let Some(t) = materials.get(p.mesh).and_then(|m| m.vertex_tints.as_ref()) {
             for &i in &p.indices {
-                let w = scene.paint[i as usize];
+                let c = scene.colors[i as usize];
                 let layer = if t.alpha {
-                    (f32::from(w & 0xFF) / 51.0).round() as usize
+                    (f32::from(c[3]) / 51.0).round() as usize
                 } else {
-                    (f32::from(w >> 8) / 12.7).round() as usize
+                    (f32::from(c[2]) / 25.5).round() as usize
                 };
                 colors[i as usize] = t.colors[layer.min(t.colors.len() - 1)].map(|c| c.clamp(0.0, 1.0));
             }
@@ -221,7 +224,10 @@ pub fn write_animated(
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
-            let tex = json!({"index": image_index(file)});
+            let mut tex = json!({"index": image_index(file)});
+            if m.layered && !matches!(slot, Slot::Emissive) {
+                tex["texCoord"] = json!(1);
+            }
             match slot {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
                 Slot::MetallicRoughness => pbr["metallicRoughnessTexture"] = tex,
@@ -464,7 +470,10 @@ impl LevelWriter {
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
-            let tex = json!({"index": self.image_index(file)});
+            let mut tex = json!({"index": self.image_index(file)});
+            if m.layered && !matches!(slot, Slot::Emissive) {
+                tex["texCoord"] = json!(1);
+            }
             match slot {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
                 Slot::MetallicRoughness => pbr["metallicRoughnessTexture"] = tex,
@@ -699,7 +708,7 @@ mod tests {
             tangents: vec![[1.0, 0.0, 0.0, 1.0]; 3],
             uv0: vec![[0.0; 2]; 3],
             uv1: vec![[0.0; 2]; 3],
-            paint: vec![255, 13 << 8 | 255, 25 << 8 | 255],
+            colors: vec![[0, 0, 0, 255], [0, 0, 26, 255], [0, 0, 50, 255]],
             joints: vec![[0, 1, 2, 0]; 3],
             weights: vec![[0.5, 0.25, 0.25, 0.0]; 3],
             primitives: if with_triangle {

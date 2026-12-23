@@ -952,6 +952,7 @@ fn auto_materials(
     meshes: usize,
     out: &Path,
     palette: Option<&wf_unpack::palette::PaletteOverride>,
+    geometry: &wf_unpack::scene::Scene,
 ) -> Result<Vec<gltf::Material>> {
     let mut baker = pbr::MaterialBaker::open(game)?;
     let short = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
@@ -1025,6 +1026,45 @@ fn auto_materials(
         mat.emissive_strength = baked.emissive_strength;
         mat.alpha_mask = baked.alpha_mask;
         mat.vertex_tints = plan.vertex_tints.clone();
+        if plan.layers.is_some() {
+            // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
+            let g = geometry;
+            let corner = |i: u32| {
+                let i = i as usize;
+                pbr::LayerVertex {
+                    uv0: g.uv0.get(i).copied().unwrap_or_default(),
+                    uv1: g.uv1.get(i).copied().unwrap_or_default(),
+                    color: g.colors.get(i).copied().unwrap_or_default(),
+                }
+            };
+            let triangles: Vec<[pbr::LayerVertex; 3]> = g
+                .primitives
+                .iter()
+                .filter(|p| resolved.get(p.mesh) == Some(path))
+                .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
+                .collect();
+            match baker.bake_layers(&plan, &triangles)? {
+                Some(b) => {
+                    let stem = &stems[path.as_str()];
+                    mat.images.retain(|(s, _)| *s == gltf::Slot::Emissive);
+                    for (slot, suffix, img) in [
+                        (gltf::Slot::BaseColor, "base", Some(&b.base_color)),
+                        (gltf::Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
+                        (gltf::Slot::Normal, "normal", b.normal.as_ref()),
+                    ] {
+                        if let Some(img) = img {
+                            let file = format!("{stem}_{suffix}.png");
+                            fs::write(out.join(&file), img.to_png()?)?;
+                            mat.images.push((slot, file));
+                        }
+                    }
+                    (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
+                    mat.layered = true;
+                    eprintln!("material {}: layers baked over UV1", plan.name);
+                }
+                None => eprintln!("material {}: no UV1 area; first layer only", plan.name),
+            }
+        }
         done.insert(path, mat.clone());
         result.push(mat);
     }
@@ -1217,7 +1257,7 @@ fn model_cmd(
         }
     }
     let mut materials = if textures.is_empty() {
-        auto_materials(game, path, &slots, h.meshes.len(), out, palette.as_ref())?
+        auto_materials(game, path, &slots, h.meshes.len(), out, palette.as_ref(), &scene)?
     } else {
         manual_materials(game, textures, &h.materials(), h.meshes.len(), out)?
     };
@@ -1242,6 +1282,7 @@ fn model_cmd(
                 ch.meshes.len(),
                 out,
                 palette.as_ref(),
+                &child_scene,
             )?);
             eprintln!("attached {} to {}", a.mesh, a.bone);
         } else {

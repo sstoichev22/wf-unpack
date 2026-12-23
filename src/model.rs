@@ -513,10 +513,12 @@ pub struct Vertex {
     /// Skinned models: joint (weighted bone) indices and their weights; zero otherwise.
     pub joints: [u16; 4],
     pub weights: [f32; 4],
-    /// `|position.w|` (its sign is the bitangent's): vertex paint, read by the tint-stack
-    /// materials. High byte (0..127): VERTEX_TINT_STACK layer in tenths; low byte (0..255):
-    /// VERTEX_ALPHA_TINT_STACK layer in fifths.
-    pub paint: u16,
+    /// The vertex colour the shaders see (TerrainPBRFillDeferred's vertex shader): R = byte 11
+    /// (the normal's spare byte), G = byte 15, B = bits 8-14 of `|position.w|` scaled to 0-255,
+    /// A = the low byte of `|position.w|` (the sign of w is the bitangent's). G and B are the
+    /// LAYERS=X3 blend weights; B in tenths is the VERTEX_TINT_STACK layer, A in fifths the
+    /// VERTEX_ALPHA_TINT_STACK layer.
+    pub color: [u8; 4],
 }
 
 /// Decodes a 24-bit octahedral unit vector (see the module docs).
@@ -550,7 +552,10 @@ pub fn decode_vertex(raw: &[u8], scale: [f32; 3]) -> Vertex {
         uv1: [half_at(20), half_at(22)],
         joints: [0; 4],
         weights: [0.0; 4],
-        paint: i16::from_le_bytes([raw[6], raw[7]]).unsigned_abs(),
+        color: {
+            let w = i16::from_le_bytes([raw[6], raw[7]]).unsigned_abs();
+            [raw[11], raw[15], (f32::from((w >> 8) & 0x7F) * 2.007874) as u8, w as u8]
+        },
     }
 }
 
@@ -570,7 +575,7 @@ pub fn decode_float_vertex(raw: &[u8]) -> Vertex {
         uv1: [half_at(28), half_at(30)],
         joints: [0; 4],
         weights: [0.0; 4],
-        paint: 0,
+        color: [0; 4],
     }
 }
 
