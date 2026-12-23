@@ -113,10 +113,23 @@ family's pixel and vertex permutations (`tools/shadertools`):
   `UP_BLEND_BIAS`, a `DiffuseMap` first layer and, with `UV_TILE`, `PS:UvScale` per layer.
 - `RockFillDeferred`: two detail pack maps blended by the shape map and vertex value through
   their heights, the `UP_BLEND`/`CREASE_BLEND` extra layer, the shape map's brightness and AO,
-  and `SHAPE_ALPHA=TINT_GRADIENT`.
+  and `SHAPE_ALPHA=TINT_GRADIENT`. Its `VERTEX_AO` flag is ignored: the shader's define table
+  forces `VERTEX_AO` to 0.
 
+- `ParallaxWindowDeferred`: the window as seen head-on, baked over UV0: the room atlas tile
+  (`RoomTiles`, `TileSelect`) at the back wall, the glass (`GlassTintColor` × pack grey,
+  curtains, pack-map tint quadrants) over it by curtain alpha, normal-map fresnel and
+  `GlassTintColor.a`, the shader's metalness, and `GlowMap` × `GlowTintColor` emission. The room
+  seen at an angle, the per-object random room tile and `COMPLEX_SETUP`'s vertex-placed panes
+  are left out.
 - `ArchitecturalFillDeferred` with `TX:UvOnePackMap` but another `DETAILING` mode: the same
-  UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced).
+  UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced); with
+  `DETAILING=DIFFUSE_MAP` the albedo is `DiffuseMap` (UV0) times the layers' grey, untinted.
+- `PBRFillDeferred` with one pack map (`PACKMAP=PACK_MAP`) and `TINT_COLOR_BLEND` or
+  `TINT_MASK_PACK_MAP_BLEND`: only the tint follows the vertex value, from `TintColor*` to
+  `TintColorBlend*`, baked over UV1 like the two-layer blend.
+- `EffectsPBRFill` `DETAILING=IRIDESCENCE`: the albedo is the plain effects tint; the
+  iridescent cubemap reflection is view-dependent and left out.
 
 Left out: lightmaps, per-object random UV offsets and mesh-scale tiling, distance fades
 and stochastic tiling.
@@ -137,7 +150,9 @@ and stochastic tiling.
   normal and roughness for reflections. Scrolling, flipbooks, fresnel, soft clips, vertex
   colours and fog are left out.
 
-The 188 slots whose material is not in Packages.bin name 91 materials: 84 are an empty
-name (`""`, the slot has no material) and 7 (e.g.
-`/Lotus/Objects/Grineer/Structural/Rocks/RockDesertD`, `/EE/Types/Editor/InvisMat`) are in no
-package at all, `H.Misc` included, so there is nothing to fall back to.
+`check-materials` counts slots with an empty name (`""` in a `Materials=` list, or empty in
+an entity's or level's material list; 189) as having no material. The 11 slots whose material
+is not in Packages.bin name 7 materials that are in no package at all, `H.Misc` included
+(e.g. `/Lotus/Objects/Grineer/Structural/Rocks/RockDesertD`, `/EE/Types/Editor/InvisMat`, and
+`IncarnonAdaptersSet4Mat`, whose package is spelt `InvarnonAdaptersSet4Mat`), so there is
+nothing to fall back to.

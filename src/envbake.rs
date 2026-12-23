@@ -61,6 +61,9 @@ pub struct Arch {
     pub multipliers: [[f32; 4]; 3],
     /// PS:EmissiveTintColor.
     pub emissive: [f32; 3],
+    /// DETAILING=DIFFUSE_MAP (pixel permutation 197C01): TX:DiffuseMap at UV0 times the layers'
+    /// grey and the vertex AO is the albedo, with no tint (nor AuxTintColor) and no doubling.
+    pub diffuse: Option<String>,
 }
 
 impl Arch {
@@ -114,6 +117,7 @@ impl Arch {
             ] },
             multipliers: [vs("RoughnessMultiplier", [1.0; 4]), vs("SpecularMultiplier", [1.0; 4]), vs("DetailLayerMultiplier", [1.0; 4])],
             emissive: rgb(c("EmissiveTintColor", [0.0; 4])),
+            diffuse: m.texture("DiffuseMap").filter(|_| m.get("DETAILING") == Some("DIFFUSE_MAP")),
         })
     }
 }
@@ -183,11 +187,11 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[EnvVert
         cache.insert(p.clone(), Rc::clone(&img));
         Ok(Some(img))
     };
-    let [tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1] = [
-        &a.tile, &a.trim_pack, &a.aux, &a.macro_map, &a.normal, &a.trim_normal, &a.aux_normal, &a.detail_normal, &a.trim_emissive,
+    let [tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1, dm] = [
+        &a.tile, &a.trim_pack, &a.aux, &a.macro_map, &a.normal, &a.trim_normal, &a.aux_normal, &a.detail_normal, &a.trim_emissive, &a.diffuse,
     ]
     .map(load);
-    let (tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1) = (tile?, trim_pack?, aux?, macro_map?, n0?, n1?, n2?, nd?, e1?);
+    let (tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1, dm) = (tile?, trim_pack?, aux?, macro_map?, n0?, n1?, n2?, nd?, e1?, dm?);
     let area = |p: [[f32; 2]; 3]| ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs() / 2.0;
     let a1: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv1))).sum();
     let a0: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv0))).sum();
@@ -234,7 +238,13 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[EnvVert
                 let lin = |g: f32| srgb_u8_to_linear(to_u8(g));
                 let grey = lerp(lin(pack[1]), lin(h[1]), w);
                 let shade = if trim { 1.0 } else { mac[1].min(1.0) } * if a.vertex_ao { v[12] } else { 1.0 };
-                let base: [f32; 3] = std::array::from_fn(|k| lerp(v[4 + k], a.aux_tint[k], w * a.aux_tint[3]) * 2.0 * grey * shade);
+                let base: [f32; 3] = match &dm {
+                    Some(i) => {
+                        let d = sample(i, u0, v0);
+                        std::array::from_fn(|k| srgb_u8_to_linear(to_u8(d[k])) * grey * shade)
+                    }
+                    None => std::array::from_fn(|k| lerp(v[4 + k], a.aux_tint[k], w * a.aux_tint[3]) * 2.0 * grey * shade),
+                };
                 let metal = lerp((pack[0] * v[8]).clamp(0.0, 1.0), h[0], w);
                 let metal = if a.metal_map { metal } else { metal_from_specular(metal) };
                 let rough_src = if trim || !a.macro_details { pack[2] } else { mac[3].max(pack[2]) };
@@ -380,6 +390,10 @@ pub struct Blend {
     /// SkinFillB DETAILING=PACKED_TEXTURE_BLEND (permutations 8281041, 8280241): both maps' green is
     /// albedo, only the first layer is tinted (lerp(tint x g0, g1, w)), metal 0, roughness 0.5.
     pub skin: bool,
+    /// PACKMAP=PACK_MAP with a *_BLEND tint (PBRFill permutations 8004C0001, A205C0111,
+    /// 920AC0101): one pack map, only the tint is lerped by the vertex value (`lerp(TintColor,
+    /// TintColorBlend, v1.z)`); both "layers" are the first one.
+    pub single: bool,
 }
 
 impl Blend {
@@ -401,14 +415,17 @@ impl Blend {
                 uv_scale: [a[0], a[1], b[0], b[1]],
                 metal_map: true,
                 skin: true,
+                single: false,
             });
         }
         let family = m.props.iter().any(|(k, (v, _))| {
             k.starts_with("Shader") && (v.ends_with("/PBRFillDeferred.hlsl") || v.ends_with("/OccludedPBRFillDeferred.hlsl"))
         });
-        if !family || m.get("PACKMAP") != Some("PACK_MAP_BLEND") {
+        let single = m.get("PACKMAP") == Some("PACK_MAP");
+        if !family || !(single || m.get("PACKMAP") == Some("PACK_MAP_BLEND")) {
             return None;
         }
+        let second = |k: &str| if single { k.trim_end_matches('1').to_string() } else { k.to_string() };
         let rgb = |k: &str| m.color(&format!("PS:{k}")).map_or([0.5; 3], |c| [c[0], c[1], c[2]]);
         let tint = match m.get("DETAILING")? {
             "TINT_MASK_PACK_MAP_BLEND" => BlendTint::Quadrants([
@@ -420,21 +437,22 @@ impl Blend {
         };
         let offset = m.color("VS:UvOffset").filter(|_| m.flag("UV_TILE")).unwrap_or([0.0; 4]);
         Some(Blend {
-            pack: [m.texture("PackMap"), m.texture("PackMap1")],
-            normal: [m.texture("NormalMap"), m.texture("NormalMap1")],
+            pack: [m.texture("PackMap"), m.texture(&second("PackMap1"))],
+            normal: [m.texture("NormalMap"), m.texture(&second("NormalMap1"))],
             diffuse: m.texture("DiffuseMap").filter(|_| m.flag("DIFFUSE_MAP")),
-            height: m.texture("HeightMap").filter(|_| matches!(m.get("HEIGHT_BLENDING"), Some("HEIGHT_MAP_BLENDING" | "RED_HEIGHT_OPACITY"))),
+            height: m.texture("HeightMap").filter(|_| !single && matches!(m.get("HEIGHT_BLENDING"), Some("HEIGHT_MAP_BLENDING" | "RED_HEIGHT_OPACITY"))),
             height_strength: match m.get("HEIGHT_BLENDING") {
                 Some("RED_HEIGHT_OPACITY") => m.float("PS:HeightBlendStrength").unwrap_or(1.0).clamp(0.0, 1.0),
                 _ => 1.0,
             },
             blending: [m.float("PS:BlendingConstant").unwrap_or(0.5), m.float("PS:BlendingBase").unwrap_or(0.0)],
             tint,
-            up: m.color("PS:UpBlend").filter(|_| m.flag("UP_BLEND_BIAS")),
+            up: m.color("PS:UpBlend").filter(|_| !single && m.flag("UP_BLEND_BIAS")),
             uv_offset: [offset[0], offset[1]],
-            uv_scale: m.color("PS:UvScale").filter(|_| m.flag("UV_TILE")).unwrap_or([1.0; 4]),
+            uv_scale: m.color("PS:UvScale").filter(|_| m.flag("UV_TILE")).map(|s| if single { [s[0], s[1], s[0], s[1]] } else { s }).unwrap_or([1.0; 4]),
             metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
             skin: false,
+            single,
         })
     }
 }
@@ -542,7 +560,7 @@ pub fn bake_blend(b: &Blend, packages: &mut TexturePackages, triangles: &[[EnvVe
             let d = sample(i, u[0], u[1]);
             [lin(d[0]), lin(d[1]), lin(d[2])]
         });
-        let albedo: [f32; 3] = std::array::from_fn(|k| lerp(first[k], lin(s1[1]), w));
+        let albedo: [f32; 3] = std::array::from_fn(|k| if b.single { first[k] } else { lerp(first[k], lin(s1[1]), w) });
         let metal = lerp(s0[0], s1[0], w);
         let metal = if b.metal_map { metal } else { metal_from_specular(metal) };
         let rough = lerp(s0[2], s1[2], w);
@@ -594,7 +612,6 @@ pub struct Rock {
     /// SHAPE_ALPHA=TINT_GRADIENT: PS:TintColor0-3 (alpha scales roughness) and how much of the
     /// tint the extra layer takes (PS:TintGradientBlendedContribution) at PS:TintGradientUvScale.
     pub gradient: Option<([[f32; 4]; 4], f32, [f32; 2])>,
-    pub vertex_ao: bool,
     /// PS:SpecularColor: x is the metalness with SPECULARMAP_IS_METALMAP, else a specular colour.
     pub specular: [f32; 3],
     pub metal_map: bool,
@@ -645,7 +662,6 @@ impl Rock {
             blend_params: v4("BlendParams", [0.0, 1.0, 1.0, 1.0]),
             blend_shape: [f("BlendShapeNormalStrength", 0.0), f("BlendAoStrength", 1.0), f("BlendHeight", 1.0), f("BlendBaseStrength", 0.0)],
             gradient,
-            vertex_ao: m.flag("VERTEX_AO"),
             specular: [spec[0], spec[1], spec[2]],
             metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
         })
@@ -690,14 +706,11 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
         .fold(0.0, f32::max);
     let size = (density * (a0 / a1).sqrt()).clamp(256.0, 4096.0) as u32;
     let size = size.next_power_of_two().min(4096);
-    let attrs = |v: &EnvVertex| {
-        let ao = ((f32::from(v.color[3] >> 1)) * 2.007874).floor() / 255.0;
-        [v.uv0[0], v.uv0[1], f32::from(v.color[0]) / 255.0, f32::from(v.color[2]) / 255.0, ao, v.up[0], v.up[1], v.up[2]]
-    };
+    let attrs = |v: &EnvVertex| [v.uv0[0], v.uv0[1], f32::from(v.color[0]) / 255.0, f32::from(v.color[2]) / 255.0, v.up[0], v.up[1], v.up[2]];
     let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
     let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
-    let texels = raster(triangles, size, attrs, |v: &[f32; 8]| {
-        let (u, vtx, vextra, vao) = ([v[0], v[1]], v[2], v[3], v[4]);
+    let texels = raster(triangles, size, attrs, |v: &[f32; 7]| {
+        let (u, vtx, vextra) = ([v[0], v[1]], v[2], v[3]);
         let at = |i: &Option<Rc<Image>>, s: [f32; 2], d: [f32; 4]| i.as_ref().map_or(d, |i| sample(i, u[0] * s[0], u[1] * s[1]));
         let shape = at(&sm, r.shape_uv, [1.0, 0.5, 0.0, 0.0]);
         let (u1, u2) = ([r.layer_uv[0], r.layer_uv[1]], [r.layer_uv[2], r.layer_uv[3]]);
@@ -729,7 +742,7 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
                 let len = (x * x + y * y + z * z).sqrt().max(1e-4);
                 let s = r.blend_params[3].clamp(0.0, 1.0);
                 let n = [x / len * s, y / len * s, 1.0 + (z / len - 1.0) * s];
-                Some((v[5] * n[0] + v[6] * n[1] + v[7] * n[2]) * r.blend_shape[3] + vextra)
+                Some((v[4] * n[0] + v[5] * n[1] + v[6] * n[2]) * r.blend_shape[3] + vextra)
             }
         };
         let e = e.map(|e| e.clamp(0.0, 1.0));
@@ -743,7 +756,7 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
             }
             None => [1.0; 4],
         };
-        let shade_ao = (r.base_strength[1] * (shape[0] - 1.0) + 1.0).clamp(0.0, 1.0) * if r.vertex_ao { vao } else { 1.0 };
+        let shade_ao = (r.base_strength[1] * (shape[0] - 1.0) + 1.0).clamp(0.0, 1.0);
         let ao = (shade_ao + (1.0 - r.blend_shape[1]) * wx).clamp(0.0, 1.0);
         let base: [f32; 3] = std::array::from_fn(|k| lerp(col[k], lin(ex[k]) * btint[k], wx) * ao);
         let rough = lerp((lerp(p1[3], p2[3], w2) * rough_tint).clamp(0.0, 1.0), (exn[3] * btint[3]).clamp(0.0, 1.0), wx).max(0.04);
@@ -765,6 +778,135 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
     Ok(Some(finish(&texels, size, [0.0; 3])))
 }
 
+/// ParallaxWindowDeferred: glass over an interior-mapped room (pixel permutations 1 and 11 for
+/// COMPLEX_SETUP=0, 133 with CURTAINS and the pack-map tint quadrants, 137 adding INTERIOR_GLOW).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parallax {
+    pub pack: Option<String>,
+    pub normal: Option<String>,
+    pub room: Option<String>,
+    pub curtains: Option<String>,
+    /// INTERIOR_GLOW: TX:GlowMap at the curtain UV times PS:GlowTintColor, as emission.
+    pub glow: Option<(String, [f32; 3])>,
+    /// PS:GlassTintColor: rgb doubled times the pack map's grey; alpha biases the glass weight.
+    pub glass: [f32; 4],
+    pub room_tiles: [f32; 2],
+    pub tile_select: f32,
+    pub curtain_tiles: [f32; 2],
+    /// TINT_MASK_PACKMAP (COMPLEX_SETUP): PS:TintColor0-3 over the pack map's alpha quadrants.
+    pub tints: Option<[[f32; 3]; 4]>,
+}
+
+impl Parallax {
+    pub fn from_material(m: &Material) -> Option<Parallax> {
+        if !m.props.iter().any(|(k, (v, _))| k.starts_with("Shader") && v.ends_with("/ParallaxWindowDeferred.hlsl")) {
+            return None;
+        }
+        let v2 = |k: &str, d: [f32; 2]| m.color(k).map_or(d, |c| [c[0], c[1]]);
+        let rgb = |k: &str| m.color(k).map_or([0.5; 3], |c| [c[0], c[1], c[2]]);
+        let complex = m.flag("COMPLEX_SETUP");
+        Some(Parallax {
+            pack: m.texture("GlassPackMap"),
+            normal: m.texture("GlassNormalMap"),
+            room: m.texture("RoomTexture"),
+            curtains: m.flag("CURTAINS").then(|| m.texture("CurtainsTexture")).flatten(),
+            glow: m.flag("INTERIOR_GLOW").then(|| m.texture("GlowMap")).flatten().map(|t| {
+                let c = m.color("PS:GlowTintColor").unwrap_or([1.0; 4]);
+                (t, [c[0], c[1], c[2]])
+            }),
+            glass: m.color("PS:GlassTintColor").unwrap_or([1.0, 1.0, 1.0, 0.0]),
+            room_tiles: v2("PS:RoomTiles", [1.0; 2]),
+            tile_select: m.float("PS:TileSelect").unwrap_or(1.0),
+            curtain_tiles: v2("PS:CurtainTiles", [1.0; 2]),
+            tints: (complex && m.get("DETAILING") == Some("TINT_MASK_PACKMAP"))
+                .then(|| std::array::from_fn(|k| rgb(&format!("PS:TintColor{k}")))),
+        })
+    }
+}
+
+/// Where the room atlas is read for a window point `p` (-1..1 over the pane) seen head-on: the
+/// view ray goes straight in and hits the back wall at k = 1/(1 + 1) of the way, so the room UV is
+/// p/4 + 1/2 within the tile picked by TileSelect (per-object random tile offset taken as 0).
+pub fn parallax_room_uv(p: [f32; 2], tiles: [f32; 2], select: f32) -> [f32; 2] {
+    let idx = (select - 1.0).floor() / tiles[0];
+    let tile = [idx.fract() * tiles[0], idx.floor()];
+    std::array::from_fn(|k| (p[k] * 0.25 + 0.5 + tile[k]) / tiles[k])
+}
+
+/// Bakes a [`Parallax`] window over one UV0 tile as seen head-on (N.V from the glass normal map,
+/// no fresnel beyond it): albedo = lerp(room, glass tint, saturate(curtain.a + (1 - N.V)^2 +
+/// GlassTintColor.a)). Pixel output o2 (emission) is 0 except the glow; the emissive image comes
+/// back divided by the returned strength.
+// shortcut: COMPLEX_SETUP takes the pane position from vertex bytes 11 and the layer byte; this
+// takes it from frac(UV0) as the simple setup does. Upgrade: raster the room per vertex.
+pub fn bake_parallax(px: &Parallax, packages: &mut TexturePackages) -> Result<Option<(EnvBake, f32)>> {
+    let mut load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
+        p.as_ref().map(|p| Ok(Rc::new(Image::from_texture(&packages.load(p)?)?))).transpose()
+    };
+    let (pack, normal, room, curtains) = (load(&px.pack)?, load(&px.normal)?, load(&px.room)?, load(&px.curtains)?);
+    let glow = load(&px.glow.as_ref().map(|g| g.0.clone()))?;
+    let Some(room) = room else { return Ok(None) };
+    let size = [&pack, &normal, &curtains].iter().filter_map(|i| i.as_ref().map(|i| i.width.max(i.height))).fold(512, u32::max).min(2048);
+    let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
+    let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
+    let n = size as usize * size as usize;
+    let (mut texels, mut emission) = (vec![[0.0f32; 8]; n], vec![[0.0f32; 3]; n]);
+    for y in 0..size {
+        for x in 0..size {
+            let (u, v) = ((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+            let pk = pack.as_ref().map_or([0.04, 0.5, 0.5, 0.0], |i| sample(i, u, v));
+            let nm = normal.as_ref().map_or([0.5, 0.5, 1.0, 1.0], |i| sample(i, u, v));
+            let (nx, ny) = (nm[0] * 2.0 - 1.0, nm[1] * 2.0 - 1.0);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+            let ruv = parallax_room_uv([u * 2.0 - 1.0, v * 2.0 - 1.0], px.room_tiles, px.tile_select);
+            let r = sample(&room, ruv[0], ruv[1]);
+            let cuv = [u / px.curtain_tiles[0], v / px.curtain_tiles[1]];
+            let c = curtains.as_ref().map_or([0.0; 4], |i| sample(i, cuv[0], cuv[1]));
+            let tint = match &px.tints {
+                Some(t) => {
+                    let a = |o: [f32; 2]| pack.as_ref().map_or(0.0, |i| sample(i, u * 0.5 + o[0], v * 0.5 + o[1])[3]);
+                    let ws = [a([0.0, 0.0]), a([0.5, 0.0]), a([0.0, 0.5]), a([0.5, 0.5])];
+                    let mut q = [0.5f32; 3];
+                    for (w, col) in ws.iter().zip(t) {
+                        q = std::array::from_fn(|k| lerp(q[k], col[k], *w));
+                    }
+                    q.map(|k| 2.0 * k)
+                }
+                None => [1.0; 3],
+            };
+            let w = (c[3] + (1.0 - nz.clamp(0.0, 1.0)).powi(2) + px.glass[3]).clamp(0.0, 1.0);
+            let albedo: [f32; 3] = std::array::from_fn(|k| {
+                let glass = lerp(2.0 * px.glass[k] * lin(pk[1]), lin(c[k]), c[3]);
+                lerp(lin(r[k]), glass * tint[k], w)
+            });
+            // Metalness: the pack red as a specular colour tinted by GlassTintColor (permutation 1:
+            // lerp(r, r GlassTint, saturate(1.5 r))), then saturate((max - 0.08) 3.125); the
+            // albedo output moves to that colour by the metalness
+            let spec: [f32; 3] = std::array::from_fn(|k| pk[0] * lerp(1.0, px.glass[k], (1.5 * pk[0]).clamp(0.0, 1.0)));
+            let metal = ((spec.iter().fold(0.0f32, |m, &c| m.max(c)) - 0.08) * 3.125).clamp(0.0, 1.0);
+            let albedo: [f32; 3] = std::array::from_fn(|k| lerp(albedo[k], spec[k], metal));
+            let i = (y * size + x) as usize;
+            texels[i] = [albedo[0], albedo[1], albedo[2], metal, pk[2], nx, ny, 0.0];
+            if let (Some(g), Some((_, gc))) = (&glow, &px.glow) {
+                let e = sample(g, cuv[0], cuv[1]);
+                emission[i] = std::array::from_fn(|k| lin(e[k]) * gc[k]);
+            }
+        }
+    }
+    let mut out = finish(&texels, size, [0.0; 3]);
+    let peak = emission.iter().flatten().fold(0.0f32, |m, &e| m.max(e));
+    let strength = peak.max(1.0);
+    if peak > 0.0 {
+        let mut img = Image::new(size, size);
+        for (i, e) in emission.iter().enumerate() {
+            let c = e.map(|k| to_u8(linear_to_srgb(k / strength)));
+            img.rgba[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+        out.emissive = Some(img);
+    }
+    Ok(Some((out, strength)))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -781,13 +923,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parallax_head_on_room_uv() {
+        // Head-on the centre of the pane sees the centre of the back wall of tile TileSelect
+        assert_eq!(parallax_room_uv([0.0, 0.0], [1.0, 1.0], 1.0), [0.5, 0.5]);
+        assert_eq!(parallax_room_uv([1.0, -1.0], [1.0, 1.0], 1.0), [0.75, 0.25]);
+        // TileSelect 2 on a 4x2 atlas: second tile of the first row
+        assert_eq!(parallax_room_uv([0.0, 0.0], [4.0, 2.0], 2.0), [1.5 / 4.0, 0.25]);
+    }
+
+    #[test]
     fn arch_vertex_lerps_the_stack_and_splits_trims() {
         let a = Arch {
             tile: None, trim_pack: None, aux: None, macro_map: None, normal: None, trim_normal: None, aux_normal: None,
             detail_normal: None, trim_emissive: None, trim: true, aux_blend: true, macro_details: true, vertex_ao: true,
             metal_map: true, uv_scale: [1.0; 4], aux_uv: [1.0; 2], aux_params: [0.5, 0.0, 1.0, 1.0, 1.0], aux_tint: [0.5; 4],
             trim_normal_blend: 1.0, detail_params: [1.0; 4], detail_strength: [1.0; 2],
-            tints: [[0.0; 3], [0.1; 3], [0.2; 3], [0.3; 3], [0.4; 3]], multipliers: [[2.0, 3.0, 4.0, 5.0]; 3], emissive: [0.0; 3],
+            tints: [[0.0; 3], [0.1; 3], [0.2; 3], [0.3; 3], [0.4; 3]], multipliers: [[2.0, 3.0, 4.0, 5.0]; 3], emissive: [0.0; 3], diffuse: None,
         };
         // Layer 0.15 (byte 38.25 -> 38): halfway between TintColor0 and TintColor1
         let (tint, m, trim) = arch_vertex(&a, 38);

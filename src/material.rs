@@ -539,6 +539,8 @@ pub struct Plan {
     pub rock: Option<crate::envbake::Rock>,
     /// Unlit effect materials (CombinerFXFill, SkyboxFill, Emissive.hlsl), baked at time 0.
     pub fx: Option<crate::fxbake::Fx>,
+    /// ParallaxWindowDeferred windows, baked over UV0 as seen head-on.
+    pub parallax: Option<crate::envbake::Parallax>,
     /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
     pub char_x4: Option<CharX4>,
     /// CharacterPBRDetailDeferred X3/X4 detailing; `tint` then holds the pack map's alpha quadrants.
@@ -1049,9 +1051,6 @@ impl Plan {
             }
             Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND" | "TINT_MASK_PACKMAP") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
-                if m.get("DETAILING") == Some("TINT_MASK_PACKMAP") {
-                    unsupported.push("parallax window room and curtains (view-dependent)".into());
-                }
                 if m.get("DETAILING") == Some("TINT_MASK_PACK_MAP_BLEND") {
                     unsupported.push("DETAILING=TINT_MASK_PACK_MAP_BLEND (blend part)".into());
                 }
@@ -1072,6 +1071,12 @@ impl Plan {
                     base: [0.5; 3],
                     default_colors: false,
                 })
+            }
+            // EffectsPBRFill permutation 3C04000001: the albedo is the plain effects tint; the
+            // iridescence is a cubemap reflection (view-dependent) added to the lighting output
+            Some("IRIDESCENCE") if effects => {
+                unsupported.push("iridescent reflection (view-dependent)".into());
+                None
             }
             Some(other) if other != "NONE" => {
                 unsupported.push(format!("DETAILING={other}"));
@@ -1104,6 +1109,9 @@ impl Plan {
             if m.get("DETAILING").is_some_and(|d| d.starts_with("TINT_MASK")) {
                 unsupported.push("architectural tint mask over the UV1 layers".into());
             }
+            if arch.as_ref().is_some_and(|a| a.diffuse.is_some()) {
+                unsupported.retain(|u| u != "DETAILING=DIFFUSE_MAP");
+            }
         }
         let blend = crate::envbake::Blend::from_material(m);
         if blend.is_some() {
@@ -1111,7 +1119,11 @@ impl Plan {
         }
         let rock = crate::envbake::Rock::from_material(m);
         let fx = crate::fxbake::Fx::from_material(m);
-        if rock.is_some() || fx.is_some() {
+        let parallax = crate::envbake::Parallax::from_material(m);
+        if parallax.is_some() {
+            unsupported.push("parallax window room seen head-on only (view-dependent)".into());
+        }
+        if rock.is_some() || fx.is_some() || parallax.is_some() {
             unsupported.retain(|u| !u.starts_with("environment layers"));
         }
         // Pack and normal maps at UV0 x PS:UvScale.xy: SnowFillDeferred (permutation 405, + time
@@ -1133,7 +1145,7 @@ impl Plan {
             _ if ice => m.color("PS:DiffuseColor").map_or([1.0; 3], |c| [c[0], c[1], c[2]]),
             // EffectsPBRFill, seen head-on: 2 lerp(lerp(0.5, TintColor, TintSwitches.x),
             // SecondaryTintColor, SecondaryTintColor.a SecondaryTintSwitches.x)
-            _ if effects && m.get("DETAILING").is_none_or(|d| d == "NONE") => {
+            _ if effects && m.get("DETAILING").is_none_or(|d| d == "NONE" || d == "IRIDESCENCE") => {
                 let c = |k: &str, d: [f32; 4]| m.color(k).unwrap_or(d);
                 let (t, ts, sec, ss) = (c("PS:TintColor", [0.5; 4]), c("PS:TintSwitches", [1.0; 4]), c("PS:SecondaryTintColor", [0.0; 4]), c("PS:SecondaryTintSwitches", [0.0; 4]));
                 effects_tint(t, ts[0], sec, sec[3] * ss[0])
@@ -1160,8 +1172,11 @@ impl Plan {
             blend,
             rock,
             fx,
+            parallax,
             alpha_cutoff,
-            vertex_ao: m.flag("VERTEX_AO"),
+            // RockFillDeferred compiles VERTEX_AO out (its define table forces it to 0, as it forces
+            // USE_PACKED_SPECULAR to 1), so the material flag does nothing there
+            vertex_ao: m.flag("VERTEX_AO") && !family("/RockFillDeferred.hlsl"),
             ao_power: if hair { m.float("PS:AOPower").unwrap_or(1.0) } else { 1.0 },
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             detail_diffuse,
@@ -1475,6 +1490,30 @@ mod plan_tests {
         assert_eq!(effects_tint([0.5; 4], 1.0, [0.0; 4], 0.0), [1.0; 3]);
         assert_eq!(effects_tint([1.0, 0.0, 0.0, 1.0], 1.0, [0.25; 4], 1.0), [0.5; 3]);
         assert_eq!(effects_tint([1.0, 0.0, 0.0, 1.0], 0.0, [0.25; 4], 0.0), [1.0; 3]);
+        // One pack map with a *_BLEND tint: both layers are the first, the weight is the raw vertex value
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/PBRFillDeferred.hlsl"),
+            ("PACKMAP", "PACK_MAP"),
+            ("DETAILING", "TINT_COLOR_BLEND"),
+            ("TX:PackMap", "P"),
+            ("UV_TILE", "1"),
+            ("UP_BLEND_BIAS", "1"),
+            ("PS:UvScale", "{2,3,1,1}"),
+        ]);
+        let b = crate::envbake::Blend::from_material(&m).unwrap();
+        assert!(b.single && b.up.is_none() && b.pack[0] == b.pack[1]);
+        assert_eq!(b.uv_scale, [2.0, 3.0, 2.0, 3.0]);
+        assert!(!Plan::new(&m, |_| true).unsupported.iter().any(|u| u.contains("blend part")));
+        // Architectural DIFFUSE_MAP: DiffuseMap is the albedo over the UV1 layers
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/ArchitecturalFillDeferred.hlsl"),
+            ("DETAILING", "DIFFUSE_MAP"),
+            ("TX:UvOnePackMap", "P"),
+            ("TX:DiffuseMap", "D.png"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.arch.unwrap().diffuse.as_deref(), Some("/Lotus/W/D.png"));
+        assert!(plan.unsupported.is_empty(), "{:?}", plan.unsupported);
     }
 
     #[test]
