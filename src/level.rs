@@ -101,7 +101,7 @@ impl RawLevel {
     pub fn parse(head: &[u8], body: &[u8]) -> Result<Self> {
         let common = CommonHeader::parse(head).context("common header")?;
         ensure!(
-            common.kind == KIND_LEVEL,
+            (common.kind == KIND_LEVEL || common.kind == 213),
             "level type {} is not supported (only {KIND_LEVEL})",
             common.kind
         );
@@ -239,7 +239,7 @@ impl StaticLevel {
     pub fn parse(head: &[u8], body: &[u8]) -> Result<Self> {
         let common = CommonHeader::parse(head).context("common header")?;
         ensure!(
-            common.kind == KIND_STATIC_LEVEL,
+            (common.kind == KIND_STATIC_LEVEL || common.kind == 37),
             "static level type {} is not supported (only {KIND_STATIC_LEVEL})",
             common.kind
         );

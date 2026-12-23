@@ -104,6 +104,14 @@ enum Command {
         /// colours, i.e. its energy colours on the emissive parts
         #[arg(long)]
         suit: Option<String>,
+        /// Replace the model's materials slot by slot (an entity's `OverrideMaterial`): absolute
+        /// material paths separated by commas, an empty entry keeps the model's own
+        #[arg(long)]
+        materials: Option<String>,
+        /// An entity using this model (e.g. /Lotus/Types/Enemies/Sentients/Eidolon/SentientTeralystAvatar):
+        /// also write the meshes it attaches to bones (`AutoSimChildren`), such as armour plates
+        #[arg(long)]
+        entity: Option<String>,
         #[arg(long, default_value = DEFAULT_GAME_DIR)]
         game: PathBuf,
     },
@@ -123,6 +131,12 @@ enum Command {
     /// Print the Packages.bin text of an entity and of each entity it derives from
     Props {
         path: String,
+        #[arg(long, default_value = DEFAULT_GAME_DIR)]
+        game: PathBuf,
+    },
+    /// Write every Packages.bin entity as JSON lines {path, parent, text} to a file
+    DumpPackages {
+        out: PathBuf,
         #[arg(long, default_value = DEFAULT_GAME_DIR)]
         game: PathBuf,
     },
@@ -529,6 +543,7 @@ fn main() -> Result<()> {
             strict,
         )?),
         Command::Props { path, game } => props_cmd(&expand_home(&game), &path),
+        Command::DumpPackages { out, game } => dump_packages_cmd(&expand_home(&game), &out),
         Command::FindText { needle, game } => find_text_cmd(&expand_home(&game), &needle),
         Command::CheckPackages { game } => check_packages_cmd(&expand_home(&game)),
         Command::CheckModels { game } => check_models_cmd(&expand_home(&game)),
@@ -539,6 +554,8 @@ fn main() -> Result<()> {
             textures,
             animations,
             suit,
+            materials,
+            entity,
             game,
         } => model_cmd(
             &expand_home(&game),
@@ -548,6 +565,8 @@ fn main() -> Result<()> {
             &textures,
             animations.as_deref(),
             suit.as_deref(),
+            materials.as_deref(),
+            entity.as_deref(),
         ),
         Command::Palette { suit, game } => lighting_cmd::palette_cmd(&expand_home(&game), &suit),
         Command::Anim {
@@ -1004,6 +1023,7 @@ fn auto_materials(
         mat.roughness_factor = baked.roughness_factor;
         mat.emissive_factor = baked.emissive_factor;
         mat.emissive_strength = baked.emissive_strength;
+        mat.alpha_mask = baked.alpha_mask;
         done.insert(path, mat.clone());
         result.push(mat);
     }
@@ -1071,6 +1091,7 @@ fn winding_agreement(model: &Model, tris: &[u32]) -> f64 {
     agree as f64 / total.max(1) as f64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_cmd(
     game: &Path,
     path: &str,
@@ -1079,6 +1100,8 @@ fn model_cmd(
     textures: &[String],
     animations: Option<&str>,
     suit: Option<&str>,
+    material_overrides: Option<&str>,
+    entity: Option<&str>,
 ) -> Result<()> {
     let read = |name: &str| -> Result<Vec<u8>> {
         Ok(match Package::open_in(game, name)? {
@@ -1182,19 +1205,48 @@ fn model_cmd(
         eprintln!("note: this model has no triangles at LOD {lod}; writing LOD {used_lod}");
     }
     let lod = used_lod;
-    let scene = wf_unpack::scene::prepare(&model, lod, true)?;
-    let materials = if textures.is_empty() {
-        auto_materials(
-            game,
-            path,
-            &h.materials(),
-            h.meshes.len(),
-            out,
-            palette.as_ref(),
-        )?
+    let mut scene = wf_unpack::scene::prepare(&model, lod, true)?;
+    let mut slots = h.materials();
+    for (slot, m) in slots
+        .iter_mut()
+        .zip(material_overrides.unwrap_or_default().split(','))
+    {
+        if !m.trim().is_empty() {
+            *slot = m.trim().to_string();
+        }
+    }
+    let mut materials = if textures.is_empty() {
+        auto_materials(game, path, &slots, h.meshes.len(), out, palette.as_ref())?
     } else {
         manual_materials(game, textures, &h.materials(), h.meshes.len(), out)?
     };
+    for a in match entity {
+        Some(e) => entity_attachments(game, e)?,
+        None => Vec::new(),
+    } {
+        let child = read_model(game, &a.mesh)?;
+        let child_scene = wf_unpack::scene::prepare(&child, child.usable_lod(lod)?, true)?;
+        let base = materials.len();
+        let attached = if a.bone.is_empty() {
+            scene.attach_skinned(&child_scene, base)
+        } else {
+            scene.attach(&child_scene, &a.bone, a.position, a.rotation, a.scale, base)
+        };
+        if attached {
+            let ch = &child.header;
+            materials.extend(auto_materials(
+                game,
+                &a.mesh,
+                &ch.materials(),
+                ch.meshes.len(),
+                out,
+                palette.as_ref(),
+            )?);
+            eprintln!("attached {} to {}", a.mesh, a.bone);
+        } else {
+            eprintln!("skipped {}: no matching bone {:?}", a.mesh, a.bone);
+        }
+    }
     let clips = match animations {
         Some(filter) => {
             let skin = scene
@@ -1247,7 +1299,11 @@ fn check_models_cmd(game: &Path) -> Result<()> {
     }
     let mut stats: BTreeMap<u16, Stats> = BTreeMap::new();
     let mut fbx_kinds: BTreeMap<u16, usize> = BTreeMap::new();
+    let log_paths = std::env::var_os("WF_REBASE_LOG").is_some();
     for e in &entries {
+        if log_paths {
+            eprintln!("MODEL {}", e.path);
+        }
         let Ok(raw) = head.read(e) else { continue };
         let Ok(common) = CommonHeader::parse(&raw) else {
             continue;
@@ -1288,6 +1344,9 @@ fn check_models_cmd(game: &Path) -> Result<()> {
                 }
             }
             Err(err) => {
+                if std::env::var_os("WF_CHECK_ALL").is_some() {
+                    eprintln!("FAIL {}: {err:#}", e.path);
+                }
                 let key: String = format!("{err:#}").group_key();
                 st.errors.entry(key).or_default().push(e.path.clone());
             }
@@ -1320,6 +1379,144 @@ fn check_models_cmd(game: &Path) -> Result<()> {
     }
     println!("other .fbx types (not supported): {fbx_kinds:?}");
     Ok(())
+}
+
+/// Reads and decodes the model at `path`.
+fn read_model(game: &Path, path: &str) -> Result<Model> {
+    let read = |name: &str| -> Result<Vec<u8>> {
+        Ok(match Package::open_in(game, name)? {
+            Some(mut pkg) => pkg.read_path(path)?.unwrap_or_default(),
+            None => Vec::new(),
+        })
+    };
+    let raw = read("H.Misc")?;
+    anyhow::ensure!(!raw.is_empty(), "{path} is not in H.Misc");
+    Model::from_parts(
+        ModelHeader::parse(&raw)?,
+        &read("B.Misc")?,
+        &read("F.Misc")?,
+    )
+}
+
+/// One `AutoSimChildren` entry that attaches a mesh to a bone.
+struct Attachment {
+    bone: String,
+    mesh: String,
+    position: [f32; 3],
+    rotation: [f32; 4],
+    scale: f32,
+}
+
+/// The `{a,b,c}` numbers of a value.
+fn numbers<const N: usize>(v: Option<&str>, default: [f32; N]) -> [f32; N] {
+    let n: Vec<f32> = v
+        .unwrap_or_default()
+        .trim_matches(|c| c == '{' || c == '}')
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    n.try_into().unwrap_or(default)
+}
+
+/// The entries of the first `AutoSimChildren={...}` block of an entity text, as key/value lists.
+/// `None` when `text` does not set AutoSimChildren; an empty list when it clears it (`={}`).
+fn sim_children(text: &str) -> Option<Vec<Vec<(String, String)>>> {
+    let mut lines = text
+        .lines()
+        .skip_while(|l| !l.trim().starts_with("AutoSimChildren={"));
+    if lines.next()?.trim() != "AutoSimChildren={" {
+        return Some(Vec::new());
+    }
+    let (mut depth, mut cur, mut out) = (1i32, Vec::new(), Vec::new());
+    for l in lines.map(str::trim) {
+        if depth == 1 {
+            match l.chars().next() {
+                Some('{') => depth = 2,
+                Some('}') => break,
+                _ => {}
+            }
+            continue;
+        }
+        if depth == 2 && l.starts_with('}') {
+            out.push(std::mem::take(&mut cur));
+            depth = 1;
+            continue;
+        }
+        if depth == 2 {
+            if let Some((k, v)) = l.split_once('=') {
+                cur.push((k.to_string(), v.to_string()));
+            }
+        }
+        depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+    }
+    Some(out)
+}
+
+/// The meshes `entity` (or the nearest ancestor that lists any) attaches to bones.
+fn entity_attachments(game: &Path, entity: &str) -> Result<Vec<Attachment>> {
+    let bin = PackagesBin::load(game)?;
+    let mut texts = bin.texts()?;
+    let mut out = Vec::new();
+    for p in bin.lineage(entity).0 {
+        let Some(text) = texts.text(&p)? else {
+            continue;
+        };
+        // The nearest entity that sets the list owns it, even when it clears it
+        let Some(children) = sim_children(&text) else {
+            continue;
+        };
+        for c in children {
+            let get = |k: &str| c.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+            let (Some(bone), Some(ty)) = (get("BoneName"), get("Type")) else {
+                continue;
+            };
+            let bone = bone.trim_matches('"');
+            // Chance below 255 marks a random variant (a mask over a helmet): the export keeps the base look
+            if get("Attach") == Some("0") || get("Chance").is_some_and(|c| c != "255") {
+                continue;
+            }
+            // The child's mesh is the first Mesh= of its lineage, relative to the entity that sets it
+            let mut mesh = None;
+            let lineage = bin.lineage(ty).0;
+            // Effect decorations are animated, additive FX meshes a baked PBR material cannot show
+            if lineage.iter().any(|q| q.ends_with("EffectDecoration")) {
+                eprintln!("skipped {ty} on {bone}: an effect");
+                continue;
+            }
+            let mut mesh_scale = None;
+            for q in lineage {
+                let text = texts.text(&q)?;
+                mesh_scale = mesh_scale.or_else(|| {
+                    text.as_deref()?
+                        .lines()
+                        .find_map(|l| l.strip_prefix("MeshScale=")?.parse::<f32>().ok())
+                });
+                let found = text.and_then(|t| {
+                    t.lines()
+                        .find_map(|l| l.strip_prefix("Mesh="))
+                        .map(|m| material::resolve_path(material::folder(&q), m.trim_matches('"')))
+                });
+                if found.is_some() {
+                    mesh = found;
+                    break;
+                }
+            }
+            let Some(mesh) = mesh.filter(|m| m.ends_with(".fbx")) else {
+                eprintln!("skipped {ty} on {bone}: no mesh");
+                continue;
+            };
+            out.push(Attachment {
+                bone: bone.to_string(),
+                mesh,
+                position: numbers(get("LocalPosition"), [0.0; 3]),
+                rotation: numbers(get("LocalRotation"), [0.0, 0.0, 0.0, 1.0]),
+                scale: get("Scale").and_then(|s| s.parse().ok()).unwrap_or(1.0)
+                    * mesh_scale.unwrap_or(1.0),
+            });
+        }
+        break;
+    }
+    Ok(out)
 }
 
 fn props_cmd(game: &Path, path: &str) -> Result<()> {
@@ -1564,6 +1761,22 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
     Ok(())
 }
 
+fn dump_packages_cmd(game: &Path, out: &Path) -> Result<()> {
+    use std::io::Write;
+    let bin = PackagesBin::load(game)?;
+    let mut texts = bin.texts()?;
+    let mut paths: Vec<&str> = bin.paths().collect();
+    paths.sort_unstable();
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for path in &paths {
+        let text = texts.text(path)?.unwrap_or_default();
+        let line = serde_json::json!({ "path": path, "parent": bin.parent(path), "text": text });
+        writeln!(w, "{line}")?;
+    }
+    eprintln!("{} entities -> {}", paths.len(), out.display());
+    Ok(())
+}
+
 fn find_text_cmd(game: &Path, needle: &str) -> Result<()> {
     let bin = PackagesBin::load(game)?;
     let mut texts = bin.texts()?;
@@ -1713,5 +1926,16 @@ mod tests {
         let joined = safe_join(out, "/a\\..\\..\\b").unwrap();
         assert_eq!(joined.parent(), Some(out));
         assert_eq!(safe_join(out, "/C:x"), Some(out.join("C:x")));
+    }
+
+    #[test]
+    fn sim_children_reads_entries_and_clears() {
+        let text = "A=1\nAutoSimChildren={\n{\nLocalPosition={0,1,0}\nBoneName=GAME_C1_HEAD1\nType=X\n},\n{\nBoneName=\"\"\nType=Y\n}\n}\nB=2";
+        let c = sim_children(text).unwrap();
+        assert_eq!(c.len(), 2);
+        assert!(c[0].contains(&("LocalPosition".into(), "{0,1,0}".into())));
+        assert!(c[1].contains(&("Type".into(), "Y".into())));
+        assert_eq!(sim_children("AutoSimChildren={}\n").unwrap().len(), 0);
+        assert!(sim_children("A=1").is_none());
     }
 }

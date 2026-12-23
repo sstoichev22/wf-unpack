@@ -63,7 +63,11 @@ pub fn anim_cmd(game: &Path, target: &str, filter: Option<&str>) -> Result<()> {
         {
             continue;
         }
-        let Some((_, h)) = pk.header(&e)? else {
+        // One file the reader does not handle (check-anims lists them) must not end the scan
+        let Some((_, h)) = pk.header(&e).unwrap_or_else(|err| {
+            eprintln!("skipped {}: {err:#}", e.path);
+            None
+        }) else {
             continue;
         };
         for s in &h.skeletons {
@@ -181,7 +185,10 @@ pub fn clips_for_skin(game: &Path, skin: &SceneSkin, filter: &str) -> Result<Vec
         if !pk.is_live(i) || !may_be_animation(&e) || !clip_filter_matches(filter, &e.path) {
             continue;
         }
-        let Some((raw, h)) = pk.header(&e)? else {
+        let Some((raw, h)) = pk.header(&e).unwrap_or_else(|err| {
+            eprintln!("skipped {}: {err:#}", e.path);
+            None
+        }) else {
             continue;
         };
         seen += 1;
@@ -189,38 +196,67 @@ pub fn clips_for_skin(game: &Path, skin: &SceneSkin, filter: &str) -> Result<Vec
             .skeletons
             .iter()
             .enumerate()
+            // A clip may carry a few helper bones the model lacks (a blend or tendril connector):
+            // up to one in twenty is tolerated and their tracks are dropped
             .filter(|(_, s)| {
-                s.bones
+                let missing = s
+                    .bones
                     .iter()
-                    .all(|b| bone_index.contains_key(b.name.as_str()))
+                    .filter(|b| !bone_index.contains_key(b.name.as_str()))
+                    .count();
+                missing * 20 <= s.bones.len()
             })
             .map(|(i, _)| i)
             .collect();
         if usable.is_empty() {
             wrong_skeleton += 1;
+            if std::env::var_os("WF_ANIM_LOG").is_some() {
+                for s in &h.skeletons {
+                    let missing: Vec<&str> = s
+                        .bones
+                        .iter()
+                        .map(|b| b.name.as_str())
+                        .filter(|n| !bone_index.contains_key(n))
+                        .collect();
+                    eprintln!(
+                        "{} skeleton {}: {} of {} bones missing {:?}",
+                        e.path,
+                        s.name,
+                        missing.len(),
+                        s.bones.len(),
+                        &missing[..missing.len().min(12)]
+                    );
+                }
+            }
             continue;
         }
         if clips.len() + usable.len() > 400 {
             bail!("--animations {filter:?} matches too many clips; narrow it");
         }
-        let all = pk.decode_with(&e.path, &raw)?;
+        let all = match pk.decode_with(&e.path, &raw) {
+            Ok(all) => all,
+            Err(err) => {
+                eprintln!("skipped {}: {err:#}", e.path);
+                continue;
+            }
+        };
         let single = all.len() == 1;
         for a in &all {
             let skel_index = a.skeleton_index;
             if !usable.contains(&skel_index) {
                 continue;
             }
-            let map: Vec<usize> = a
+            let map: Vec<Option<usize>> = a
                 .bones
                 .iter()
-                .map(|b| bone_index[b.name.as_str()])
+                .map(|b| bone_index.get(b.name.as_str()).copied())
                 .collect();
             let channels = a
                 .channels(true)
                 .into_iter()
-                .map(|mut c| {
-                    c.node = map[c.node];
-                    c
+                .filter_map(|mut c| {
+                    c.node = map[c.node]?;
+                    Some(c)
                 })
                 .collect();
             let base = clip_name(&e.path);

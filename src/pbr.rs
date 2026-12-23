@@ -164,11 +164,11 @@ fn to_u8(v: f32) -> u8 {
 }
 
 /// The tint multiplier the game's fill shaders build from the four mask
-/// weights and `PS:TintColor0..3` (linear): start at 0.5, lerp towards each
+/// weights and `PS:TintColor0..3` (linear): start at `base` (`PS:BaseTintColor`, 0.5 by default), lerp towards each
 /// colour by its mask in turn (0, 1, 2, 3), double, and keep the vector's
 /// length at 0.04 or more. A tint colour of 0.5 therefore means "unchanged".
-pub fn layered_tint(mask: [u8; 4], tints: &[[f32; 3]; 4]) -> [f32; 3] {
-    let mut t = [0.5f32; 3];
+pub fn layered_tint(mask: [u8; 4], base: [f32; 3], tints: &[[f32; 3]; 4]) -> [f32; 3] {
+    let mut t = base;
     for (i, tint) in tints.iter().enumerate() {
         let w = f32::from(mask[i]) / 255.0;
         for k in 0..3 {
@@ -264,6 +264,8 @@ pub struct Baked {
     pub emissive_factor: [f32; 3],
     /// `KHR_materials_emissive_strength`: `PS:EmissiveMapAtten`.
     pub emissive_strength: f32,
+    /// Base colour alpha is coverage: write alphaMode MASK.
+    pub alpha_mask: bool,
 }
 
 /// Halves an image until its longer side is at most `max`, or a side is 1 pixel (a box filter
@@ -355,6 +357,7 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
             loader.get(&t.mask)?,
             t.layout,
             t.colors.map(|c| [c[0], c[1], c[2]]),
+            t.base,
         )),
         None => None,
     };
@@ -401,10 +404,19 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
                         }
                         _ => diffuse_lin,
                     };
-                    let t = tint.as_ref().map_or([1.0; 3], |(mask, layout, colors)| {
-                        layered_tint(mask_at(mask, *layout, x, y, w, h), colors)
-                    });
+                    let t = tint
+                        .as_ref()
+                        .map_or([1.0; 3], |(mask, layout, colors, base)| {
+                            layered_tint(mask_at(mask, *layout, x, y, w, h), *base, colors)
+                        });
                     let mut c_lin = [0, 1, 2].map(|k| a_lin[k] * t[k]);
+                    let mut alpha = 255;
+                    if let Some(h) = plan.hair_tint {
+                        // strands are white on black: luminance is coverage; tint 0.5 = unchanged
+                        let l = (a_lin[0] + a_lin[1] + a_lin[2]) / 3.0;
+                        alpha = to_u8(linear_to_srgb(l) * 1.5);
+                        c_lin = [0, 1, 2].map(|k| (2.0 * h[k] * t[k]).min(1.0));
+                    }
                     if spec_tints_base {
                         let s =
                             srgb_to_linear(read(&plan.metalness, metal_img.as_deref(), x, y, w, h));
@@ -414,7 +426,7 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
                         }
                     }
                     let c = c_lin.map(|v| to_u8(linear_to_srgb(v)));
-                    out.put(x, y, [c[0], c[1], c[2], 255]);
+                    out.put(x, y, [c[0], c[1], c[2], alpha]);
                 }
             }
             (Some(out), [1.0; 4])
@@ -471,6 +483,7 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         None => (None, [0.0; 3], 1.0),
     };
 
+    let alpha_mask = plan.hair_tint.is_some() && base_color.is_some();
     Ok(Baked {
         base_color,
         base_color_factor,
@@ -481,6 +494,7 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         emissive,
         emissive_factor,
         emissive_strength,
+        alpha_mask,
     })
 }
 
@@ -566,6 +580,7 @@ mod tests {
                     [0.9, 0.1, 0.1, 1.0],
                     [0.3, 0.3, 0.3, 1.0],
                 ],
+                base: [0.5; 3],
                 default_colors: false,
             }),
             roughness: Source::Channel("/P.png".into(), 2),
@@ -578,6 +593,7 @@ mod tests {
             emissive_cutoff: 1.0,
             emissive_atten: 8.0,
             unsupported: Vec::new(),
+            hair_tint: None,
         };
         let b = bake(&plan, &mut packages).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -629,22 +645,28 @@ mod tests {
         ];
         let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
         // No mask: 0.5 doubled is 1, the material's own colour
-        assert!(near(layered_tint([0, 0, 0, 0], &tints), [1.0, 1.0, 1.0]));
+        assert!(near(
+            layered_tint([0, 0, 0, 0], [0.5; 3], &tints),
+            [1.0, 1.0, 1.0]
+        ));
         // A tint of 0.5 means "unchanged", 1.0 doubles
-        assert!(near(layered_tint([255, 0, 0, 0], &tints), [2.0, 0.0, 0.0]));
+        assert!(near(
+            layered_tint([255, 0, 0, 0], [0.5; 3], &tints),
+            [2.0, 0.0, 0.0]
+        ));
         // Green over red, alpha over everything
         assert!(near(
-            layered_tint([255, 255, 0, 0], &tints),
+            layered_tint([255, 255, 0, 0], [0.5; 3], &tints),
             [0.0, 2.0, 0.0]
         ));
         assert!(near(
-            layered_tint([255, 255, 255, 255], &tints),
+            layered_tint([255, 255, 255, 255], [0.5; 3], &tints),
             [1.0, 1.0, 1.0]
         ));
-        let half = layered_tint([255, 128, 0, 0], &tints);
+        let half = layered_tint([255, 128, 0, 0], [0.5; 3], &tints);
         assert!((half[0] - 0.996).abs() < 0.01 && (half[1] - 1.004).abs() < 0.01);
         // Near black keeps at least a length of 0.04
-        let dark = layered_tint([255, 0, 0, 0], &[[0.0; 3]; 4]);
+        let dark = layered_tint([255, 0, 0, 0], [0.5; 3], &[[0.0; 3]; 4]);
         assert!((dark.iter().map(|c| c * c).sum::<f32>().sqrt() - 0.04).abs() < 1e-3);
     }
 

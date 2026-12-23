@@ -133,6 +133,7 @@ impl Materials<'_> {
                     mat.roughness_factor = baked.roughness_factor;
                     mat.emissive_factor = baked.emissive_factor;
                     mat.emissive_strength = baked.emissive_strength;
+                    mat.alpha_mask = baked.alpha_mask;
                 }
                 Err(e) => report
                     .material_failures

@@ -32,6 +32,8 @@ pub struct Material {
     pub emissive_factor: [f32; 3],
     /// `KHR_materials_emissive_strength`, written when it is not 1.
     pub emissive_strength: f32,
+    /// alphaMode MASK (cutoff 0.5, double-sided), for hair and fur cards.
+    pub alpha_mask: bool,
 }
 
 impl Material {
@@ -44,6 +46,7 @@ impl Material {
             roughness_factor: 0.6,
             emissive_factor: [1.0; 3],
             emissive_strength: 1.0,
+            alpha_mask: false,
         }
     }
 }
@@ -179,6 +182,11 @@ pub fn write_animated(
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
+        if m.alpha_mask {
+            mat["alphaMode"] = json!("MASK");
+            mat["alphaCutoff"] = json!(0.5);
+            mat["doubleSided"] = json!(true);
+        }
         for (slot, file) in &m.images {
             let tex = json!({"index": image_index(file)});
             match slot {
@@ -417,6 +425,11 @@ impl LevelWriter {
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
+        if m.alpha_mask {
+            mat["alphaMode"] = json!("MASK");
+            mat["alphaCutoff"] = json!(0.5);
+            mat["doubleSided"] = json!(true);
+        }
         for (slot, file) in &m.images {
             let tex = json!({"index": self.image_index(file)});
             match slot {

@@ -801,6 +801,13 @@ pub fn decompose(m: &[[f32; 4]; 4]) -> ([f32; 3], [f32; 4], [f32; 3]) {
     (t, q.map(|v| v / n), scale)
 }
 
+const IDENTITY4: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
 pub fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum()))
 }
@@ -817,6 +824,62 @@ pub struct Model {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub skeleton: Option<Skeleton>,
+}
+
+/// Some models number each mesh's vertices from 0 (all its LODs share that range) and store
+/// the meshes' vertices one after another. Told apart by every mesh starting at index 0 and the
+/// ranges adding up to exactly the vertex count; each mesh then gets the vertices before it added.
+fn rebase_mesh_indices(meshes: &[MeshInfo], indices: &mut [u32], vertex_count: usize) {
+    if meshes.len() < 2 {
+        return;
+    }
+    let mut ranges = Vec::with_capacity(meshes.len());
+    for m in meshes {
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for lod in 0..LOD_COUNT {
+            let start = m.lod_offsets[lod] as usize;
+            let Some(slice) = indices.get(start..start + m.lod_counts[lod] as usize) else {
+                return;
+            };
+            for &i in slice {
+                lo = lo.min(i);
+                hi = hi.max(i);
+            }
+        }
+        if lo == u32::MAX {
+            return;
+        }
+        ranges.push((lo, hi));
+    }
+    let total: usize = ranges.iter().map(|&(_, hi)| hi as usize + 1).sum();
+    if ranges.iter().any(|&(lo, _)| lo != 0) || total != vertex_count {
+        return;
+    }
+    // Each index range must belong to one mesh, or a shared range would be shifted twice
+    let mut spans: Vec<(u32, u32)> = meshes
+        .iter()
+        .flat_map(|m| {
+            (0..LOD_COUNT).map(|l| (m.lod_offsets[l], m.lod_offsets[l] + m.lod_counts[l]))
+        })
+        .filter(|&(a, b)| a < b)
+        .collect();
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[1].0 < w[0].1) {
+        return;
+    }
+    if std::env::var_os("WF_REBASE_LOG").is_some() {
+        eprintln!("REBASED");
+    }
+    let mut base = 0u32;
+    for (m, &(_, hi)) in meshes.iter().zip(&ranges) {
+        for lod in 0..LOD_COUNT {
+            let start = m.lod_offsets[lod] as usize;
+            for i in &mut indices[start..start + m.lod_counts[lod] as usize] {
+                *i += base;
+            }
+        }
+        base += hi + 1;
+    }
 }
 
 /// Reads inverse binds and rest poses, and maps vertex bone indices from
@@ -839,11 +902,36 @@ fn read_skeleton(
         inverse_binds.push(m);
     }
     r.skip(sh.rest_skip as usize)?;
+    // Some models store no rest pose: it is rebuilt from the inverse binds, with bones that
+    // have none sitting at their parent
+    let stored_rest =
+        data.len() >= sh.weighted.len() * 48 + sh.rest_skip as usize + sh.tree.len() * 40;
+    let mut globals: Vec<[[f32; 4]; 4]> = Vec::with_capacity(sh.tree.len());
     let mut bones = Vec::with_capacity(sh.tree.len());
     for (i, node) in sh.tree.iter().enumerate() {
-        let rotation = [f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?];
-        let translation = [f(&mut r)?, f(&mut r)?, f(&mut r)?];
-        r.skip(12)?;
+        let (rotation, translation) = if stored_rest {
+            let rotation = [f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?];
+            let translation = [f(&mut r)?, f(&mut r)?, f(&mut r)?];
+            r.skip(12)?;
+            (rotation, translation)
+        } else {
+            let p = usize::from(node.parent);
+            let parent_global = (p < i).then(|| globals[p]);
+            let global = sh
+                .weighted
+                .iter()
+                .position(|w| w == &node.name)
+                .map(|j| affine_inverse(&row_major(&inverse_binds[j])))
+                .or(parent_global)
+                .unwrap_or(IDENTITY4);
+            globals.push(global);
+            let local = match parent_global {
+                Some(pg) => mat_mul(&affine_inverse(&pg), &global),
+                None => global,
+            };
+            let (t, q, _) = decompose(&local);
+            (q, t)
+        };
         let parent = usize::from(node.parent);
         ensure!(
             parent < sh.tree.len(),
@@ -955,7 +1043,12 @@ impl Model {
             header.index_count as usize - bi,
         );
         let physx: usize = header.physx_lens.iter().map(|&l| l as usize).sum();
-        let float_positions = header.common.kind == KIND_LEVEL_FLOAT;
+        // A few type 102 models use the 32-byte float vertex of type 109; told apart by size
+        let float_positions = header.common.kind == KIND_LEVEL_FLOAT
+            || (header.skeleton.is_none()
+                && full.len() == fv * FLOAT_VERTEX_SIZE + fi * 2
+                && full.len() != fv * VERTEX_SIZE + fi * 2
+                && body.len() >= physx + 2 + bv * FLOAT_VERTEX_SIZE + bi * 2);
         let vsize = if header.skeleton.is_some() {
             SKINNED_VERTEX_SIZE
         } else if float_positions {
@@ -974,12 +1067,45 @@ impl Model {
                     + if bones > 0 { 8 } else { 0 };
                 (len, s.morph_skip as usize * 8)
             }
+            // Static models: one 48-byte matrix per bone before the vertices, and 8 bytes per
+            // morph entry after the indices (morph data is skipped, the base mesh is kept)
+            None if !float_positions => {
+                let base = physx + 2 + bv * vsize + bi * 2;
+                let bones = header.bone_count as usize * 48;
+                let morphs = header.morph_count as usize * 8;
+                match body.len() {
+                    n if n == base => (0, 0),
+                    n if n == base + bones + morphs => (bones, morphs),
+                    n if n == base + morphs => (0, morphs),
+                    n if n == base + bones => (bones, 0),
+                    _ => (0, 0),
+                }
+            }
             None => (0, 0),
         };
-        let mut expected_body = physx + 2 + skel_len + bv * vsize + morph_len + bi * 2;
+        // Skinned models put morph data before the indices, static ones after
+        let (morph_len, tail_len) = if header.skeleton.is_some() {
+            (morph_len, 0)
+        } else {
+            (0, morph_len)
+        };
+        let mut expected_body = physx + 2 + skel_len + bv * vsize + morph_len + bi * 2 + tail_len;
+        // The skeleton block holds zero or more pose sets (bones*40 + bones*4 + a short tail;
+        // animated weapon parts store several, effect meshes none). Vertices and indices sizes
+        // are exact, so the block is whatever sits between the PhysX data and the vertices.
+        // read_skeleton uses the first set as the rest pose, or the inverse binds without one.
+        let mut skel_len = skel_len;
+        if let Some(s) = &header.skeleton {
+            let min = s.weighted.len() * 48 + s.rest_skip as usize;
+            let rest = expected_body - skel_len;
+            if body.len() >= rest + min && body.len() != expected_body {
+                skel_len = body.len() - rest;
+                expected_body = body.len();
+            }
+        }
         // Some type 109 models carry whole unknown blocks after the PhysX data
         let mut physx = physx;
-        if float_positions && body.len() > expected_body {
+        if header.common.kind == KIND_LEVEL_FLOAT && body.len() > expected_body {
             let extra = body.len() - expected_body;
             ensure!(
                 extra.is_multiple_of(EXTRA_BLOCK),
@@ -1011,7 +1137,7 @@ impl Model {
         let body = &body[physx + 2..];
         let (skel_data, body) = body.split_at(skel_len);
         let (body_verts, rest) = body.split_at(bv * vsize);
-        let body_idx = &rest[morph_len..];
+        let body_idx = &rest[morph_len..rest.len() - tail_len];
         let (full_verts, full_idx) = full.split_at(fv * vsize);
         let decode = |v: &[u8]| {
             if header.skeleton.is_some() {
@@ -1027,13 +1153,14 @@ impl Model {
             .chain(full_verts.chunks_exact(vsize))
             .map(decode)
             .collect();
-        let indices: Vec<u32> = body_idx
+        let mut indices: Vec<u32> = body_idx
             .as_chunks::<2>()
             .0
             .iter()
             .chain(full_idx.as_chunks::<2>().0)
             .map(|&c| u32::from(u16::from_le_bytes(c)))
             .collect();
+        rebase_mesh_indices(&header.meshes, &mut indices, vertices.len());
         // Checked before the skeleton is read: that indexes per-vertex tables by these indices
         if let Some(&max) = indices.iter().max() {
             ensure!(
@@ -1192,6 +1319,26 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_mesh_indices_are_rebased() {
+        let mesh = |off: u32, n: u32| MeshInfo {
+            name: String::new(),
+            min: [0.0; 4],
+            max: [0.0; 4],
+            lod_offsets: [off; LOD_COUNT],
+            lod_counts: [n, 0, 0, 0, 0],
+        };
+        // Two triangles numbered from 0 each, over 3 + 4 vertices
+        let meshes = [mesh(0, 3), mesh(3, 6)];
+        let mut idx = vec![0, 1, 2, 0, 1, 3, 3, 2, 0];
+        rebase_mesh_indices(&meshes, &mut idx, 7);
+        assert_eq!(idx, vec![0, 1, 2, 3, 4, 6, 6, 5, 3]);
+        // Absolute numbering (second mesh does not start at 0) is left alone
+        let mut abs = vec![0, 1, 2, 3, 4, 6, 6, 5, 3];
+        rebase_mesh_indices(&meshes, &mut abs, 7);
+        assert_eq!(abs, vec![0, 1, 2, 3, 4, 6, 6, 5, 3]);
+    }
 
     fn vertex_bytes(
         pos: [i16; 4],

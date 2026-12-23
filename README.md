@@ -203,6 +203,8 @@ wf-unpack lightmaps /Lotus/Levels/ClanDojo/ClanObstacleCourseA.level -o out/
 wf-unpack palette /Lotus/Powersuits/Excalibur/Excalibur
 wf-unpack check-lighting --game $C        # every level: pages, probes, post-process fields, about 35 s and 0.5 GB
 wf-unpack model /Lotus/Characters/Tenno/Excalibur/ExcaliburBody_skel.fbx -o out/ --suit /Lotus/Powersuits/Excalibur/Excalibur
+# A model with the parts its entity attaches to bones (AutoSimChildren: armour, helmets, heads, tails)
+wf-unpack model /Lotus/Characters/Sentient/EidolonTeralyst/EidolonTeralyst_skel.fbx -o out/ --entity /Lotus/Types/Enemies/Sentients/Eidolon/SentientTeralystAvatar
 
 # Which game build this is (executable file version, Steam build id, format numbers) and whether the reader supports it
 wf-unpack version [--strict]

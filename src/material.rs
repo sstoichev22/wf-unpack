@@ -184,6 +184,8 @@ pub struct Tint {
     pub mask: String,
     pub layout: MaskLayout,
     pub colors: [[f32; 4]; 4],
+    /// `PS:BaseTintColor` (shader group "Untintable"): the tint where no mask is set; 0.5 = unchanged.
+    pub base: [f32; 3],
     /// True when the material sets no `PS:TintColor*` and [`DEFAULT_TINTS`] are used.
     pub default_colors: bool,
 }
@@ -215,11 +217,18 @@ pub struct Plan {
     pub emissive_atten: f32,
     /// Features seen but not reproduced, for reports.
     pub unsupported: Vec<String>,
+    /// `PS:HairTintColor`: hair/fur cards, white strands on black; luminance is coverage, colour is this tint.
+    pub hair_tint: Option<[f32; 3]>,
 }
 
 impl Plan {
     /// Picks textures from a resolved material; `exists` says whether a texture path is in H.Texture.
     pub fn new(m: &Material, exists: impl Fn(&str) -> bool) -> Plan {
+        if std::env::var_os("WF_MATDUMP").is_some() {
+            for (k, (v, o)) in &m.props {
+                eprintln!("  {k}={v}   <{o}>");
+            }
+        }
         let tex = |slot: &str| m.texture(slot).filter(|t| exists(t));
         let mut unsupported = Vec::new();
         let packmap = (m.get("PACKMAP") == Some("PACK_MAP") || m.flag("PACK_MAP"))
@@ -253,9 +262,17 @@ impl Plan {
             .map(|t| Source::Channel(t, 0))
             .or_else(|| from_pack(0))
             .unwrap_or(Source::Constant(0.0));
-        let mut normal = (m.get("NORMALS") == Some("NORMAL_MAP") || m.flag("NORMAL_MAP"))
-            .then(|| tex("NormalMap"))
-            .flatten();
+        // CharacterPBRDetail layering, X3 (Sentients) or X4: tileable layers picked by a character tint mask
+        let char_layers = matches!(m.get("LAYERS"), Some("X3" | "X4"))
+            && ["CharacterTintMask", "DetailsAoMap", "MacroPackMap"]
+                .iter()
+                .any(|k| tex(k).is_some());
+        // CharacterPBRDetail (X4) shaders always sample TX:NormalMap; they carry no NORMALS key
+        let mut normal = (m.get("NORMALS") == Some("NORMAL_MAP")
+            || m.flag("NORMAL_MAP")
+            || (char_layers && m.get("NORMALS").is_none()))
+        .then(|| tex("NormalMap"))
+        .flatten();
         if albedo == Source::Constant(1.0) && m.get("LAYERS").is_some() {
             // Layered (terrain-like) materials blend up to three layers by vertex colour; use the first
             if let Some(t) = tex("Layer_Red_DiffuseMap").or_else(|| tex("Layer_Green_DiffuseMap")) {
@@ -265,6 +282,71 @@ impl Plan {
                     .or_else(|| tex("Layer_Green_NormalMap"));
                 unsupported.push("layer blending (first layer only)".into());
             }
+        }
+        // Environment fallback (rock / structural / blend shaders): first usable colour texture we know the layout of.
+        // shortcut: ignores tiling scale and layer blending, so tileable detail maps show at 1x; fine for previews.
+        if albedo == Source::Constant(1.0) && !char_layers {
+            let rgb = [
+                "DetailOnePackMapOne",
+                "Layer_Red_DiffuseMap",
+                "DiffuseMap1",
+                "BaseDiffuseMap",
+            ];
+            let grey = [
+                "PackMap",
+                "PackMap1",
+                "UvOnePackMap",
+                "UvTwoPackMap",
+                "Layer_Red_PackMap",
+                "Layer_Green_PackMap",
+                "Layer_Blue_PackMap",
+                "MacroPackMap",
+            ];
+            if let Some(t) = rgb.iter().find_map(|k| tex(k)) {
+                albedo = Source::Rgb(t);
+            } else if let Some(t) = grey.iter().find_map(|k| tex(k)) {
+                albedo = Source::Channel(t, 1);
+            } else if let Some(t) = m
+                .props
+                .keys()
+                .filter_map(|k| k.strip_prefix("TX:"))
+                .filter(|k| k.contains("Diffuse"))
+                .find_map(&tex)
+            {
+                albedo = Source::Rgb(t);
+            } else if let Some(t) = m
+                .props
+                .keys()
+                .filter_map(|k| k.strip_prefix("TX:"))
+                .filter(|k| k.contains("PackMap"))
+                .find_map(&tex)
+            {
+                albedo = Source::Channel(t, 1);
+            }
+            if albedo != Source::Constant(1.0) {
+                unsupported.push("environment layers (first layer only)".into());
+            }
+            normal = normal.or_else(|| {
+                ["ShapeNormal", "NormalMap", "NormalMap1"]
+                    .iter()
+                    .find_map(|k| tex(k))
+            });
+        }
+        // Character X4 layering (newer frames): four tileable layers blended by TX:CharacterTintMask,
+        // with the per-mesh detail map's blue channel as AO. Approximate as AO-shaded grey tinted per layer.
+        let x4_mask = (char_layers)
+            .then(|| {
+                tex("CharacterTintMask")
+                    .or_else(|| tex("DetailMask"))
+                    .or_else(|| tex("TintMask"))
+            })
+            .flatten();
+        if albedo == Source::Constant(1.0) && x4_mask.is_some() {
+            if let Some(d) = tex("DetailsAoMap").or_else(|| tex("MacroPackMap")) {
+                albedo = Source::Channel(d, 2);
+                unsupported.push("X4 tileable layers (AO + layer tint only)".into());
+            }
+            normal = normal.or_else(|| tex("NormalMap"));
         }
         let default_colors = (0..4).all(|i| m.color(&format!("PS:TintColor{i}")).is_none());
         let colors = std::array::from_fn(|i| {
@@ -276,10 +358,19 @@ impl Plan {
                 mask,
                 layout,
                 colors,
+                base: m
+                    .color("PS:BaseTintColor")
+                    .map_or([0.5; 3], |c| [c[0], c[1], c[2]]),
                 default_colors,
             })
         };
         let tint = match m.get("DETAILING") {
+            _ if x4_mask.is_some() => tint_from(x4_mask.clone(), MaskLayout::Channels),
+            // X4 enemies (remastered Grineer, Corpus): grey diffuse, the four tint masks sit in
+            // the alpha quadrants of TX:MacroPackMap like TINT_MASK_PACK_MAP
+            _ if char_layers && tex("MacroPackMap").is_some() => {
+                tint_from(tex("MacroPackMap"), MaskLayout::PackAlphaQuadrants)
+            }
             Some("TINT_MASK") => tint_from(tex("TintMask"), MaskLayout::Channels),
             Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
@@ -307,6 +398,7 @@ impl Plan {
                 (t, single, [color[0], color[1], color[2]])
             });
         Plan {
+            hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: m
