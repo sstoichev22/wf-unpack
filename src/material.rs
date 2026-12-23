@@ -795,6 +795,10 @@ impl Plan {
                 .iter()
                 .any(|f| s.ends_with(f))
         });
+        // SludgeDeferred: same idea, its colour is the vertex constant VS:BaseColor
+        // shortcut: VS:TintColor's ripple shading is left out, refine from the Sludge shaders if it shows
+        let sludge = family("/SludgeDeferred.hlsl");
+        let liquid = liquid || sludge;
         let roughness = if liquid {
             normal = normal.or_else(|| tex("NormalMap0"));
             Source::Constant(m.float("PS:ReflectionRoughness").unwrap_or(0.08))
@@ -1267,7 +1271,7 @@ impl Plan {
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: liquid
-                .then(|| m.color("PS:RefractionTintColor"))
+                .then(|| m.color(if sludge { "VS:BaseColor" } else { "PS:RefractionTintColor" }))
                 .flatten()
                 .or_else(|| m.color("PS:DiffuseColor"))
                 .unwrap_or([0.75, 0.75, 0.75, 1.0]),
@@ -1472,6 +1476,14 @@ mod plan_tests {
                 .map(|(k, v)| (k.to_string(), (v.to_string(), "/Lotus/W/Mat".to_string())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn sludge_is_a_liquid_coloured_by_its_vertex_base_colour() {
+        let m = material(&[("Shader2", "/EE/Shaders/Deferred/SludgeDeferred.hlsl"), ("VS:BaseColor", "{0.06,0.99,0.58,1}"), ("TX:NormalMap0", "N.png")]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.diffuse_color, [0.06, 0.99, 0.58, 1.0]);
+        assert_eq!(plan.normal.as_deref(), Some("/Lotus/W/N.png"));
     }
 
     #[test]
