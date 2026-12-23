@@ -383,6 +383,12 @@ pub struct Plan {
     /// LAYERS=X3 blending, baked over the second UV set when the mesh has one; `albedo` and
     /// `normal` then hold the red layer alone, for previews without geometry.
     pub layers: Option<Layers>,
+    /// ArchitecturalFillDeferred vertex tint stacks, baked over UV1 (see [`crate::envbake`]).
+    pub arch: Option<crate::envbake::Arch>,
+    /// PBRFillDeferred two-layer pack-map blends, baked over UV1.
+    pub blend: Option<crate::envbake::Blend>,
+    /// RockFillDeferred detail/extra-layer blends, baked over UV1.
+    pub rock: Option<crate::envbake::Rock>,
     /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
     pub char_x4: Option<CharX4>,
     /// CharacterPBRDetailDeferred X3/X4 detailing; `tint` then holds the pack map's alpha quadrants.
@@ -425,7 +431,10 @@ impl Plan {
         // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
         let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP"))
             .then(|| tex("PackMap"))
-            .flatten();
+            .flatten()
+            // ParallaxWindowDeferred (permutation 133): TX:GlassPackMap is a pack map with the
+            // tint quadrants in alpha; the room and curtain layers behind it depend on the view
+            .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassPackMap")).flatten());
         let roughness_const = m.float("PS:Roughness").unwrap_or(0.5);
         // Pack map channels, worked out from the content: R = metal mask (specular level
         // when SPECULARMAP_IS_METALMAP=0), G = grey albedo (0.99 correlation with the
@@ -464,7 +473,8 @@ impl Plan {
             || m.flag("NORMAL_MAP")
             || (char_layers && m.get("NORMALS").is_none()))
         .then(|| tex("NormalMap"))
-        .flatten();
+        .flatten()
+        .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
         const LAYER: [&str; 3] = ["Red", "Green", "Blue"];
         let layers = (!char_layers && m.get("LAYERS").is_some())
             .then(|| {
@@ -650,8 +660,11 @@ impl Plan {
             // TintMask's RGBA like TINT_MASK (permutation 180C8001)
             Some("TINT_MASK" | "TINT_MASK_LIGHTMAP") => tint_from(tex("TintMask"), MaskLayout::Channels),
             Some("HAIR_DETAILS" | "EYE_TINT") => None,
-            Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND") => {
+            Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND" | "TINT_MASK_PACKMAP") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
+                if m.get("DETAILING") == Some("TINT_MASK_PACKMAP") {
+                    unsupported.push("parallax window room and curtains (view-dependent)".into());
+                }
                 if m.get("DETAILING") == Some("TINT_MASK_PACK_MAP_BLEND") {
                     unsupported.push("DETAILING=TINT_MASK_PACK_MAP_BLEND (blend part)".into());
                 }
@@ -698,7 +711,22 @@ impl Plan {
                     .unwrap_or([1.0; 4]);
                 (t, single, [color[0], color[1], color[2]])
             });
+        let arch = crate::envbake::Arch::from_material(m);
+        if arch.is_some() {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
+        let blend = crate::envbake::Blend::from_material(m);
+        if blend.is_some() {
+            unsupported.retain(|u| !u.ends_with("(blend part)"));
+        }
+        let rock = crate::envbake::Rock::from_material(m);
+        if rock.is_some() {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
         Plan {
+            arch,
+            blend,
+            rock,
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
