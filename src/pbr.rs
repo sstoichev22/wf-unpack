@@ -100,12 +100,16 @@ impl MaterialBaker {
 }
 
 /// One corner of a triangle for [`bake_layers`]: UV0 (layer tiling), UV1 (the baked image) and the
-/// vertex colour whose green and blue are the layer weights.
-#[derive(Clone, Copy, Debug)]
+/// vertex colour whose green and blue are the layer weights; model-space position, normal and
+/// tangent (as in [`crate::scene::Scene`], x mirrored) for world-projected (tri-planar) layers.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct LayerVertex {
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
     pub color: [u8; 4],
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 4],
 }
 
 /// Base colour, metallic-roughness and normal of a layered material, laid out over UV1.
@@ -142,6 +146,31 @@ pub struct LayerBake {
     pub base_color: Image,
     pub metallic_roughness: Image,
     pub normal: Option<Image>,
+    /// The metallic-roughness image's red channel is occlusion (TerrainLite macro AO).
+    pub occlusion: bool,
+}
+
+/// TerrainLiteFillDeferred UV_TREATMEANT=TRI_PLANAR (PS perm 228009): the three world planes'
+/// UVs and weights at a scene-space position and normal. The shader projects world position
+/// (VS `o5.w, o6.w, o7.w` = world matrix x position) onto x (z, y), y (x, z) and z (x, y), weighted
+/// by max(|n| - 0.3, 0) normalised. Game space is scene space with x mirrored back.
+fn tri_planar(p: [f32; 3], n: [f32; 3]) -> [([f32; 2], f32); 3] {
+    let g = [-p[0], p[1], p[2]];
+    let w = n.map(|c| (c.abs() - 0.3).max(0.0));
+    let sum = (w[0] + w[1] + w[2]).max(1e-6);
+    [([g[2], g[1]], w[0] / sum), ([g[0], g[2]], w[1] / sum), ([g[0], g[1]], w[2] / sum)]
+}
+
+/// The tri-planar normal (glTF tangent space x, y) from the planes' normal-map xy (-1..1): the
+/// shader sums them into (x1 b1 + x2 b2, y0 b0 + y2 b2, x0 b0 + y1 b1) in world space (each plane's
+/// map axes are its UV axes), then takes
+/// its dot with the vertex tangent and bitangent. `t`/`b` are scene-space glTF tangent/bitangent.
+fn tri_planar_normal(n: [[f32; 2]; 3], w: [f32; 3], t: [f32; 3], b: [f32; 3]) -> [f32; 2] {
+    let r = [n[1][0] * w[1] + n[2][0] * w[2], n[0][1] * w[0] + n[2][1] * w[2], n[0][0] * w[0] + n[1][1] * w[1]];
+    // Game world to scene space mirrors x
+    let r = [-r[0], r[1], r[2]];
+    let dot = |a: [f32; 3]| a[0] * r[0] + a[1] * r[1] + a[2] * r[2];
+    [dot(t), dot(b)]
 }
 
 /// TerrainLiteFillDeferred's layer weights (red, green, blue, black) from the vertex weights and each
@@ -229,6 +258,9 @@ pub fn layer_triangles(scene: &crate::scene::Scene, keep: impl Fn(usize) -> bool
             uv0: scene.uv0.get(i).copied().unwrap_or_default(),
             uv1: scene.uv1.get(i).copied().unwrap_or_default(),
             color: scene.colors.get(i).copied().unwrap_or_default(),
+            position: scene.positions.get(i).copied().unwrap_or_default(),
+            normal: scene.normals.get(i).copied().unwrap_or_default(),
+            tangent: scene.tangents.get(i).copied().unwrap_or_default(),
         }
     };
     scene
@@ -369,7 +401,7 @@ pub fn bake_layers(
     let size = size.next_power_of_two().min(max);
     let n = size as usize * size as usize;
     let mut base = vec![[0.0f32; 3]; n];
-    let mut mr = vec![[0.0f32; 2]; n];
+    let mut mr = vec![[0.0f32; 3]; n];
     let mut nrm = vec![[0.0f32; 2]; n];
     let mut covered = vec![false; n];
     let has_normal = maps.iter().any(|m| m[2].is_some()) || black.as_ref().is_some_and(|b| b.1.is_some()) || macro_map.is_some();
@@ -394,6 +426,7 @@ pub fn bake_layers(
                 let uv = [lerp(&|v| v.uv0[0]), lerp(&|v| v.uv0[1])];
                 let weights = [lerp(&|v| f32::from(v.color[0]) / 255.0), lerp(&|v| f32::from(v.color[1]) / 255.0), lerp(&|v| f32::from(v.color[2]) / 255.0)];
                 let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, l.default_roughness], [0.0f32; 2]);
+                let mut ao = 1.0f32;
                 if let Some((d, n, s)) = &black {
                     let (u, v) = (uv[0] * s[0], uv[1] * s[1]);
                     c = sample_wrap(d, u, v).map(srgb_u8_to_linear)[..3].try_into().unwrap();
@@ -402,9 +435,43 @@ pub fn bake_layers(
                 let mut tint = l.tints.as_ref().map_or([1.0; 4], |t| double(t.black));
                 let mut strength = 0.0f32;
                 if l.lite {
-                    let s = |i: &Arc<Image>, k: usize| match k {
-                        3 => black.as_ref().map(|b| sample_wrap(i, uv[0] * b.2[0], uv[1] * b.2[1])).unwrap_or_default(),
-                        k => sample_wrap(i, uv[0] * l.uv_scale[k][0], uv[1] * l.uv_scale[k][1]),
+                    let scale = |k: usize| if k == 3 { black.as_ref().map_or([1.0; 2], |b| b.2) } else { l.uv_scale[k] };
+                    let n = [lerp(&|v| v.normal[0]), lerp(&|v| v.normal[1]), lerp(&|v| v.normal[2])];
+                    // shortcut: model space stands in for world space (one bake per model), so level
+                    // instances share their model's projection whatever their placement
+                    let planes = l.tri_planar.then(|| {
+                        tri_planar([lerp(&|v| v.position[0]), lerp(&|v| v.position[1]), lerp(&|v| v.position[2])], n)
+                    });
+                    let s = |i: &Arc<Image>, k: usize| {
+                        let sc = scale(k);
+                        let Some(planes) = &planes else { return sample_wrap(i, uv[0] * sc[0], uv[1] * sc[1]) };
+                        let mut a = [0.0f32; 4];
+                        for (q, w) in planes.iter().filter(|p| p.1 > 0.0) {
+                            let p = sample_wrap(i, q[0] * sc[0], q[1] * sc[1]);
+                            for j in 0..4 {
+                                a[j] += f32::from(p[j]) * w;
+                            }
+                        }
+                        a.map(|v| v.round().clamp(0.0, 255.0) as u8)
+                    };
+                    // Tri-planar normals sum per plane in world space, then go to tangent space
+                    let tangent = [lerp(&|v| v.tangent[0]), lerp(&|v| v.tangent[1]), lerp(&|v| v.tangent[2])];
+                    let sign = t[0].tangent[3];
+                    let bitangent = [
+                        (n[1] * tangent[2] - n[2] * tangent[1]) * sign,
+                        (n[2] * tangent[0] - n[0] * tangent[2]) * sign,
+                        (n[0] * tangent[1] - n[1] * tangent[0]) * sign,
+                    ];
+                    let normal_of = |i: &Arc<Image>, k: usize, p: [u8; 4]| match &planes {
+                        Some(planes) => {
+                            let sc = scale(k);
+                            let xy = planes.map(|(q, _)| {
+                                let p = sample_wrap(i, q[0] * sc[0], q[1] * sc[1]);
+                                [f32::from(p[0]) / 255.0 * 2.0 - 1.0, f32::from(p[1]) / 255.0 * 2.0 - 1.0]
+                            });
+                            tri_planar_normal(xy, planes.map(|p| p.1), tangent, bitangent)
+                        }
+                        None => decode_normal(p),
                     };
                     // Layer 3 is black; its pack-two map and pack map
                     let maps_of = |k: usize| match k {
@@ -413,9 +480,9 @@ pub fn bake_layers(
                     };
                     let texels: [_; 4] = std::array::from_fn(|k| {
                         let (two, one) = maps_of(k);
-                        two.map(|i| (s(i, k), one.map(|i| s(i, k))))
+                        two.map(|i| (s(i, k), one.map(|i| (s(i, k), normal_of(i, k, s(i, k))))))
                     });
-                    let w = lite_weights(weights, texels.map(|t| t.map(|(_, p)| p.map_or(0.0, |p| f32::from(p[3]) / 255.0))), l.blending);
+                    let w = lite_weights(weights, texels.map(|t| t.map(|(_, p)| p.map_or(0.0, |p| f32::from(p.0[3]) / 255.0))), l.blending);
                     (c, m, nn) = ([0.0; 3], [0.0; 2], [0.0; 2]);
                     for (t, w) in texels.iter().zip(w) {
                         let Some((two, one)) = t else { continue };
@@ -423,10 +490,9 @@ pub fn bake_layers(
                             c[j] += srgb_u8_to_linear(two[j]) * w;
                         }
                         m[1] += f32::from(two[3]) / 255.0 * w;
-                        if let Some(p) = one {
+                        if let Some((p, n)) = one {
                             let metal = f32::from(p[2]) / 255.0;
                             m[0] += if plan.specular_workflow { metal_from_specular(metal) } else { metal } * w;
-                            let n = decode_normal(*p);
                             nn[0] += n[0] * w;
                             nn[1] += n[1] * w;
                         }
@@ -439,6 +505,8 @@ pub fn bake_layers(
                         let k: f32 = (0..4).map(|j| mn.channel[j] * w[j]).sum();
                         let mx = [f32::from(s[0]) / 255.0 * 2.0 - 1.0, -(f32::from(s[1]) / 255.0 * 2.0 - 1.0)];
                         nn = std::array::from_fn(|j| nn[j] * mn.strength[1] + mx[j] * k);
+                        // AO from the macro alpha (t8.xywz -> z): mad_sat cb0[9].w (MacroStrength.w), a - 1, 1
+                        ao = (mn.strength[3] * (f32::from(s[3]) / 255.0 - 1.0) + 1.0).clamp(0.0, 1.0);
                     }
                 }
                 for k in (0..3).filter(|_| !l.lite) {
@@ -506,7 +574,7 @@ pub fn bake_layers(
                     m[1] = (m[1] * gt[3]).clamp(0.0, 1.0);
                 }
                 let i = y as usize * size as usize + x as usize;
-                (base[i], mr[i], nrm[i], covered[i]) = (c, m, nn, true);
+                (base[i], mr[i], nrm[i], covered[i]) = (c, [m[0], m[1], ao], nn, true);
             }
         }
     }
@@ -531,7 +599,7 @@ pub fn bake_layers(
         let (x, y) = ((i % size as usize) as u32, (i / size as usize) as u32);
         let c = c.map(|v| to_u8(linear_to_srgb(v)));
         out.0.put(x, y, [c[0], c[1], c[2], 255]);
-        out.1.put(x, y, [255, to_u8(m[1]), to_u8(m[0]), 255]);
+        out.1.put(x, y, [to_u8(m[2]), to_u8(m[1]), to_u8(m[0]), 255]);
         let z = (1.0 - nn[0] * nn[0] - nn[1] * nn[1]).max(0.0).sqrt();
         out.2.put(x, y, [to_u8(nn[0] * 0.5 + 0.5), to_u8(nn[1] * 0.5 + 0.5), to_u8(z * 0.5 + 0.5), 255]);
     }
@@ -539,6 +607,7 @@ pub fn bake_layers(
         base_color: out.0,
         metallic_roughness: out.1,
         normal: has_normal.then_some(out.2),
+        occlusion: macro_map.as_ref().is_some_and(|(mn, _)| mn.strength[3] != 0.0),
     }))
 }
 
@@ -1835,8 +1904,22 @@ mod tests {
     }
 
     #[test]
+    fn tri_planar_weights_follow_the_normal() {
+        // Facing up: the y plane alone, at game (x, z) = (-scene x, z)
+        let p = tri_planar([1.0, 2.0, 3.0], [0.0, 1.0, 0.0]);
+        assert_eq!(p[1], ([-1.0, 3.0], 1.0));
+        assert_eq!(p[0].1 + p[2].1, 0.0);
+        // Diagonal in x and z: half each, y below the 0.3 threshold
+        let d = tri_planar([0.0; 3], [0.7, 0.2, 0.7]);
+        assert!((d[0].1 - 0.5).abs() < 1e-6 && d[1].1 == 0.0);
+        // Up-facing plane with tangent along scene +x: map x reads as -tangent (game x mirrored)
+        let n = tri_planar_normal([[0.0; 2], [0.5, 0.25], [0.0; 2]], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(n, [-0.5, 0.25]);
+    }
+
+    #[test]
     fn vertex_ao_bakes_over_uv0_into_occlusion() {
-        let v = |u: f32, w: f32, ao: u8| LayerVertex { uv0: [u, w], uv1: [0.0; 2], color: [0, ao, 0, 0] };
+        let v = |u: f32, w: f32, ao: u8| LayerVertex { uv0: [u, w], color: [0, ao, 0, 0], ..Default::default() };
         // Lower-left half of the square at AO 0.5; the rest is dilated from it
         let tris = [[v(0.0, 0.0, 128), v(1.0, 1.0, 128), v(0.0, 1.0, 128)]];
         let mut b = Baked {

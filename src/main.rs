@@ -1063,6 +1063,9 @@ fn auto_materials(
                             let model = material::output_stem(model_path.trim_end_matches(".fbx"));
                             let file = format!("{model}_{stem}_{suffix}.png");
                             fs::write(out.join(&file), img.to_png()?)?;
+                            if slot == gltf::Slot::MetallicRoughness && b.occlusion {
+                                mat.images.push((gltf::Slot::Occlusion, file.clone()));
+                            }
                             mat.images.push((slot, file));
                         }
                     }

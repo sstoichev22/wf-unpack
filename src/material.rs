@@ -306,6 +306,8 @@ pub struct Layers {
     pub default_roughness: f32,
     /// TerrainLiteFillDeferred TERRAIN_MACRO.
     pub macro_normal: Option<MacroNormal>,
+    /// TerrainLiteFillDeferred UV_TREATMEANT=TRI_PLANAR: layers projected on the world planes.
+    pub tri_planar: bool,
 }
 
 /// TerrainLiteFillDeferred's macro normal map.
@@ -745,6 +747,7 @@ impl Plan {
                     basis_normals,
                     lite,
                     default_roughness: if legacy { 1.0 } else { 0.5 },
+                    tri_planar: lite && m.get("UV_TREATMEANT") == Some("TRI_PLANAR"),
                     macro_normal: (lite && m.flag("TERRAIN_MACRO")).then(|| tex("TerrainMacroMap")).flatten().map(|t| {
                         let s = uv("VS:MacroUvScale", [1.0; 4]);
                         let ms = uv("PS:MacroStrength", [1.0; 4]);
