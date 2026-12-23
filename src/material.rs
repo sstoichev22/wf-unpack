@@ -18,7 +18,7 @@
 //! Model attribute text names materials relative to the model's folder,
 //! e.g. `PrimeGalatinePBR` next to `PrimeGalatine.fbx`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{bail, Result};
 
@@ -62,6 +62,99 @@ pub fn resolve_path(base_folder: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{base_folder}{name}")
+    }
+}
+
+/// `{a,"",Rel}` (or one bare path) as material paths resolved against `base_folder`; empty entries
+/// stay empty (they keep a slot's own material).
+pub fn path_list(base_folder: &str, value: &str) -> Vec<String> {
+    let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
+    inner
+        .split(',')
+        .map(|v| v.trim().trim_matches('"'))
+        .map(|v| if v.is_empty() { String::new() } else { resolve_path(base_folder, v) })
+        .collect()
+}
+
+/// What the entities of Packages.bin say about models that have no `Materials=` list of their own.
+#[derive(Debug, Default)]
+pub struct EntityMeshes {
+    /// Model path → slot materials: an entity draws the model (the nearest `Mesh=` of its lineage)
+    /// with the nearest `OverrideMaterial` list (or lone `Material`). An entity that names the mesh
+    /// itself wins over one that inherits it; ties go to the first entity path.
+    pub materials: BTreeMap<String, Vec<String>>,
+    /// Models named by other `...Mesh=` keys (particle `NozzleMesh`/`EmitterMesh`, cloth
+    /// `ControlMesh`): shapes the game samples or simulates rather than draws.
+    pub helpers: HashSet<String>,
+}
+
+impl EntityMeshes {
+    /// Reads every entity's own text once (a few seconds).
+    pub fn scan(bin: &PackagesBin, texts: &mut TextReader) -> Result<Self> {
+        let mut paths: Vec<&str> = bin.paths().collect();
+        paths.sort_unstable();
+        let mut own: HashMap<&str, (Option<String>, Option<Vec<String>>)> = HashMap::new();
+        let mut helpers = HashSet::new();
+        let mut materials = BTreeMap::new();
+        for &p in &paths {
+            let Some(t) = texts.text(p)? else { continue };
+            // A few meshes keep their Materials= list in their own Packages.bin entry only
+            if p.ends_with(".fbx") {
+                if let Some((_, v)) = parse_properties(&t).into_iter().find(|(k, _)| k == "Materials") {
+                    materials.insert(p.to_string(), path_list(folder(p), &v));
+                }
+                continue;
+            }
+            if !t.contains("Mesh=") && !t.contains("Material=") {
+                continue;
+            }
+            let f = folder(p);
+            let (mut mesh, mut mats) = (None, None);
+            for (k, v) in parse_properties(&t) {
+                let v = v.trim_matches('"');
+                match k.as_str() {
+                    "Mesh" if v.ends_with(".fbx") => mesh = Some(resolve_path(f, v)),
+                    "OverrideMaterial" => mats = Some(path_list(f, v)),
+                    "Material" if mats.is_none() && !v.is_empty() && !v.contains('{') => {
+                        mats = Some(vec![resolve_path(f, v)]);
+                    }
+                    _ => {}
+                }
+            }
+            // Particle and cloth shapes sit at any depth (inside emitter blocks)
+            for (k, v) in t.lines().filter_map(|l| l.split_once('=')) {
+                let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+                if k != "Mesh" && k.ends_with("Mesh") && v.ends_with(".fbx") {
+                    helpers.insert(resolve_path(f, v));
+                }
+            }
+            if mesh.is_some() || mats.is_some() {
+                own.insert(p, (mesh, mats));
+            }
+        }
+        // Entities naming the mesh themselves first, then those inheriting it
+        for inherited in [false, true] {
+            for &p in &paths {
+                let (chain, _) = bin.lineage(p);
+                let mut found = chain.iter().filter_map(|c| own.get(c.as_str()).map(|o| (c == p, o)));
+                let Some((own_mesh, mesh)) = found.clone().find_map(|(me, o)| o.0.as_ref().map(|m| (me, m))) else {
+                    continue;
+                };
+                if own_mesh == inherited {
+                    continue;
+                }
+                if let Some(list) = found.find_map(|(_, o)| o.1.as_ref()).filter(|l| l.iter().any(|m| !m.is_empty())) {
+                    // A list naming a material the file lacks gives way to a later complete one
+                    let complete = |l: &[String]| l.iter().all(|m| m.is_empty() || bin.contains(m));
+                    let slot = materials.entry(mesh.clone()).or_insert_with(|| list.clone());
+                    if !complete(slot) && complete(list) {
+                        slot.clone_from(list);
+                    }
+                }
+            }
+        }
+        helpers.retain(|m| !materials.contains_key(m));
+        Ok(Self { materials, helpers })
     }
 }
 
@@ -389,6 +482,10 @@ pub struct Plan {
     pub pbr_detail: Option<PbrDetail>,
     /// CharacterFillDeferred emission (its red channel always, Lo/Hi always; see [`CharEmission`]).
     pub char_emission: Option<CharEmission>,
+    /// AlphaTest=1 over a DiffuseMap albedo, or hair: base colour alpha below this is cut.
+    pub alpha_cutoff: Option<f32>,
+    /// VERTEX_AO: occlusion is the mesh's vertex AO byte (see [`crate::pbr::apply_vertex_ao`]).
+    pub vertex_ao: bool,
 }
 
 /// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
@@ -465,6 +562,20 @@ impl Plan {
             || (char_layers && m.get("NORMALS").is_none()))
         .then(|| tex("NormalMap"))
         .flatten();
+        // Liquids have no colour map: a refracting surface over scrolling normal maps. Their first
+        // normal map and reflection roughness stand in; shortcut: RefractionTintColor stands for
+        // the refraction, an opaque approximation of a transparent surface
+        let liquid = m.get("Shader2").is_some_and(|s| {
+            ["/WaterDeferred.hlsl", "/OceanDeferred.hlsl", "/DeimosGooDeferred.hlsl", "/VenusCoolantDeferred.hlsl"]
+                .iter()
+                .any(|f| s.ends_with(f))
+        });
+        let roughness = if liquid {
+            normal = normal.or_else(|| tex("NormalMap0"));
+            Source::Constant(m.float("PS:ReflectionRoughness").unwrap_or(0.08))
+        } else {
+            roughness
+        };
         const LAYER: [&str; 3] = ["Red", "Green", "Blue"];
         let layers = (!char_layers && m.get("LAYERS").is_some())
             .then(|| {
@@ -698,7 +809,15 @@ impl Plan {
                     .unwrap_or([1.0; 4]);
                 (t, single, [color[0], color[1], color[2]])
             });
+        let hair = m.color("PS:HairTintColor").is_some() || m.get("DETAILING") == Some("HAIR_DETAILS");
+        let diffuse_albedo = tex("DiffuseMap").is_some_and(|d| albedo == Source::Rgb(d))
+            || pbr_detail.as_ref().is_some_and(|d| d.diffuse.is_some());
+        // shortcut: hair clips dithered (A·HairDetailsParams.w against noise); AlphaTestValue stands in
+        let alpha_cutoff = (hair || m.flag("AlphaTest") && diffuse_albedo)
+            .then(|| m.float("AlphaTestValue").unwrap_or(0.5));
         Plan {
+            alpha_cutoff,
+            vertex_ao: m.flag("VERTEX_AO"),
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
@@ -720,8 +839,10 @@ impl Plan {
             pbr_detail,
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
-            diffuse_color: m
-                .color("PS:DiffuseColor")
+            diffuse_color: liquid
+                .then(|| m.color("PS:RefractionTintColor"))
+                .flatten()
+                .or_else(|| m.color("PS:DiffuseColor"))
                 .unwrap_or([0.75, 0.75, 0.75, 1.0]),
             tint,
             roughness,
@@ -862,6 +983,22 @@ mod tests {
         assert_eq!(folder("/A/B/c.png"), "/A/B/");
         assert_eq!(resolve_path("/A/", "c.png"), "/A/c.png");
         assert_eq!(resolve_path("/A/", "/X/c.png"), "/X/c.png");
+    }
+
+    #[test]
+    fn entity_meshes_take_the_nearest_override() {
+        let raw = build(&[
+            ("/Fx/", "BaseDeco", "", Some("Mesh=Frag.fbx\nOverrideMaterial={FragMat,\"\"}\n")),
+            ("/Fx/", "SmallDeco", "/Fx/BaseDeco", Some("MeshScale=0.5\n")),
+            ("/Fx/", "Other", "/Fx/BaseDeco", Some("Mesh=/Fx/Small.fbx\n")),
+            ("/Fx/", "Smoke", "", Some("Material=/Fx/SmokeMat\nNozzleMesh=/Fx/Sphere.fbx\n")),
+        ]);
+        let bin = PackagesBin::parse(&raw).unwrap();
+        let e = EntityMeshes::scan(&bin, &mut bin.texts().unwrap()).unwrap();
+        assert_eq!(e.materials["/Fx/Frag.fbx"], ["/Fx/FragMat", ""]);
+        // Other names its own mesh and inherits BaseDeco's list
+        assert_eq!(e.materials["/Fx/Small.fbx"], ["/Fx/FragMat", ""]);
+        assert!(e.helpers.contains("/Fx/Sphere.fbx") && e.materials.len() == 2);
     }
 
     #[test]

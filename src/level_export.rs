@@ -96,7 +96,7 @@ impl Materials<'_> {
         *self
             .layered
             .entry(path.to_string())
-            .or_insert_with(|| baker.plan(path, path).is_ok_and(|p| p.layers.is_some()))
+            .or_insert_with(|| baker.plan(path, path).is_ok_and(|p| p.layers.is_some() || p.vertex_ao))
     }
 
     /// The glTF material for a resolved material path; `layer` (model index and its geometry
@@ -123,7 +123,9 @@ impl Materials<'_> {
                 let mut baked = baker.bake(&plan)?;
                 let mut layered = false;
                 if let Some((_, tris)) = &layer {
-                    if let Some(b) = baker.bake_layers(&plan, tris, self.opts.max_texture.unwrap_or(4096))? {
+                    if plan.vertex_ao && plan.layers.is_none() {
+                        crate::pbr::apply_vertex_ao(&mut baked, tris);
+                    } else if let Some(b) = baker.bake_layers(&plan, tris, self.opts.max_texture.unwrap_or(4096))? {
                         (baked.base_color, baked.metallic_roughness, baked.normal) =
                             (Some(b.base_color), Some(b.metallic_roughness), b.normal);
                         (baked.base_color_factor, baked.metallic_factor, baked.roughness_factor) =
@@ -171,7 +173,7 @@ impl Materials<'_> {
                     mat.roughness_factor = baked.roughness_factor;
                     mat.emissive_factor = baked.emissive_factor;
                     mat.emissive_strength = baked.emissive_strength;
-                    mat.alpha_mask = baked.alpha_mask;
+                    mat.alpha_cutoff = baked.alpha_cutoff;
                 }
                 Err(e) => report
                     .material_failures

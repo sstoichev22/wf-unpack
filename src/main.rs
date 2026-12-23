@@ -978,7 +978,7 @@ fn auto_materials(
     let mut done: HashMap<&str, gltf::Material> = HashMap::new();
     let mut result = Vec::new();
     for i in 0..meshes {
-        let (Some(name), Some(path)) = (names.get(i), resolved.get(i)) else {
+        let (Some(name), Some(path)) = (names.get(i).filter(|n| !n.is_empty()), resolved.get(i)) else {
             result.push(gltf::Material::named("material"));
             continue;
         };
@@ -1002,7 +1002,12 @@ fn auto_materials(
             }
         };
         eprintln!("material {}: {}", plan.name, describe_plan(&plan));
-        let baked = baker.bake(&plan)?;
+        let mut baked = baker.bake(&plan)?;
+        // Vertex AO follows this model's geometry: its metallic-roughness file is per model
+        let ao_model = plan.vertex_ao && plan.layers.is_none();
+        if ao_model {
+            pbr::apply_vertex_ao(&mut baked, &pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path)));
+        }
         for (slot, suffix, img) in [
             (gltf::Slot::BaseColor, "base", &baked.base_color),
             (
@@ -1014,7 +1019,10 @@ fn auto_materials(
             (gltf::Slot::Emissive, "emissive", &baked.emissive),
         ] {
             if let Some(img) = img {
-                let file = format!("{}_{suffix}.png", stems[path.as_str()]);
+                let mut file = format!("{}_{suffix}.png", stems[path.as_str()]);
+                if ao_model && slot == gltf::Slot::MetallicRoughness {
+                    file = format!("{}_{file}", material::output_stem(model_path.trim_end_matches(".fbx")));
+                }
                 fs::write(out.join(&file), img.to_png()?)?;
                 if slot == gltf::Slot::MetallicRoughness && baked.occlusion {
                     mat.images.push((gltf::Slot::Occlusion, file.clone()));
@@ -1027,7 +1035,7 @@ fn auto_materials(
         mat.roughness_factor = baked.roughness_factor;
         mat.emissive_factor = baked.emissive_factor;
         mat.emissive_strength = baked.emissive_strength;
-        mat.alpha_mask = baked.alpha_mask;
+        mat.alpha_cutoff = baked.alpha_cutoff;
         mat.vertex_tints = plan.vertex_tints.clone();
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
@@ -1245,6 +1253,21 @@ fn model_cmd(
     let lod = used_lod;
     let mut scene = wf_unpack::scene::prepare(&model, lod, true)?;
     let mut slots = h.materials();
+    if slots.is_empty() && textures.is_empty() {
+        // No Materials= list (Deco and FX meshes): the entity drawing the model has them
+        let bin = PackagesBin::load(game)?;
+        let index = material::EntityMeshes::scan(&bin, &mut bin.texts()?)?;
+        if let Some(list) = index.materials.get(path) {
+            eprintln!("no Materials= list; using an entity's OverrideMaterial {list:?}");
+            slots = list.clone();
+        } else if let Some(list) =
+            wf_unpack::level::instance_materials(game, &HashSet::from([path.to_string()]))?.remove(path)
+        {
+            eprintln!("no Materials= list; using a level instance's OverrideMaterial {list:?}");
+            slots = list;
+        }
+    }
+    slots.resize(slots.len().max(h.meshes.len()), String::new());
     for (slot, m) in slots
         .iter_mut()
         .zip(material_overrides.unwrap_or_default().split(','))
@@ -1631,6 +1654,7 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
     head.set_nocache();
     let mut misc = Package::open(&game.join("H.Misc.toc"))?;
     let textures = TexturePackages::open(game)?;
+    let entity_meshes = material::EntityMeshes::scan(&bin, &mut texts)?;
     let entries: Vec<_> = head
         .toc
         .entries
@@ -1639,6 +1663,15 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
         .cloned()
         .collect();
 
+    // Models with no Materials= list that no entity draws: what the levels place them with
+    let wanted: HashSet<String> = entries
+        .iter()
+        .filter(|e| !entity_meshes.materials.contains_key(&e.path))
+        .filter_map(|e| head.read(e).ok().and_then(|raw| ModelHeader::parse(&raw).ok()).map(|h| (e, h)))
+        .filter(|(_, h)| h.materials().is_empty())
+        .map(|(e, _)| e.path.clone())
+        .collect();
+    let level_materials = wf_unpack::level::instance_materials(game, &wanted)?;
     let mut outcomes: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut note = |key: String, example: &str| {
         outcomes
@@ -1663,10 +1696,32 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
             continue;
         };
         models += 1;
-        let names = header.materials();
+        let mut names = header.materials();
         if names.is_empty() {
-            note("model has no Materials= list".into(), &e.path);
-            continue;
+            let lower = e.path.to_ascii_lowercase();
+            match entity_meshes.materials.get(&e.path) {
+                Some(list) => {
+                    note("no Materials= list; materials from an entity's OverrideMaterial".into(), &e.path);
+                    names = list.clone();
+                }
+                None if level_materials.contains_key(&e.path) => {
+                    note("no Materials= list; materials from a level instance".into(), &e.path);
+                    names = level_materials[&e.path].clone();
+                }
+                None => {
+                    let why = if ["referencemesh", "controlmesh", "refmesh", "/cloth/"].iter().any(|k| lower.contains(k)) {
+                        "cloth simulation proxy (not drawn)"
+                    } else if entity_meshes.helpers.contains(&e.path) {
+                        "particle emitter / cloth control shape (not drawn)"
+                    } else if lower.contains("collision") {
+                        "collision mesh (not drawn)"
+                    } else {
+                        "no entity or level gives it one"
+                    };
+                    note(format!("model has no Materials= list: {why}"), &e.path);
+                    continue;
+                }
+            }
         }
         let mut all_textured = true;
         for name in &names {
