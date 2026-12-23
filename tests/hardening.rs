@@ -477,7 +477,7 @@ mod toc {
             raw.extend(entry(0, 4, 4, 63, &name));
         }
         let (out, stats) = measure(|| Toc::parse(&raw).map(|t| t.entries.len()));
-        let e = out.err().expect("accepted");
+        let e = out.expect_err("accepted");
         assert!(
             e.to_string()
                 .contains("the limit for a file of 486056 bytes"),
