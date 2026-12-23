@@ -21,12 +21,13 @@
 
 use anyhow::{ensure, Result};
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::cache::Package;
 use crate::header::CommonHeader;
-use crate::material::{self, CharX4, PbrDetail, MaskLayout, Material, Plan, Source};
+use crate::material::{self, CharX4, PbrDetail, MaskLayout, Material, Plan, Planet, Source};
 use crate::packages::{PackagesBin, TextReader};
 use crate::texture::{Texture, TexturePackages};
 
@@ -57,6 +58,8 @@ pub struct MaterialBaker {
     pub bin: PackagesBin,
     pub misc: Package,
     pub textures: TexturePackages,
+    /// Decoded textures shared by bakes (a level bakes many materials from the same textures).
+    pub layer_textures: TextureCache,
 }
 
 impl MaterialBaker {
@@ -65,6 +68,7 @@ impl MaterialBaker {
             bin: PackagesBin::load(game)?,
             misc: Package::open(&game.join("H.Misc.toc"))?,
             textures: TexturePackages::open(game)?,
+            layer_textures: TextureCache::default(),
         })
     }
 
@@ -82,11 +86,16 @@ impl MaterialBaker {
     }
 
     pub fn bake(&mut self, plan: &Plan) -> Result<Baked> {
-        bake(plan, &mut self.textures)
+        self.bake_max(plan, u32::MAX)
+    }
+
+    /// [`MaterialBaker::bake`] from textures shrunk to at most `max` texels wide.
+    pub fn bake_max(&mut self, plan: &Plan, max: u32) -> Result<Baked> {
+        bake(plan, &mut self.textures, &mut self.layer_textures, max)
     }
 
     pub fn bake_layers(&mut self, plan: &Plan, triangles: &[[LayerVertex; 3]], max: u32) -> Result<Option<LayerBake>> {
-        bake_layers(plan, &mut self.textures, triangles, max)
+        bake_layers(plan, &mut self.textures, &mut self.layer_textures, triangles, max)
     }
 }
 
@@ -100,10 +109,72 @@ pub struct LayerVertex {
 }
 
 /// Base colour, metallic-roughness and normal of a layered material, laid out over UV1.
+/// Decoded textures at most `max` texels wide, with their original size; the oldest go first
+/// past [`TextureCache::BUDGET`] bytes.
+#[derive(Default)]
+pub struct TextureCache {
+    entries: VecDeque<(String, u32, u32, Arc<Image>)>,
+    bytes: usize,
+}
+
+impl TextureCache {
+    const BUDGET: usize = 1 << 30;
+
+    /// `path` shrunk to at most `max` texels wide, and its original width or height, the larger.
+    fn get(&mut self, packages: &mut TexturePackages, path: &str, max: u32) -> Result<(Arc<Image>, u32)> {
+        if let Some((_, _, size, img)) = self.entries.iter().find(|e| e.0 == path && e.1 == max) {
+            return Ok((Arc::clone(img), *size));
+        }
+        let img = Image::from_texture(&packages.load(path)?)?;
+        let size = img.width.max(img.height);
+        let img = Arc::new(shrink(img, max));
+        self.bytes += img.rgba.len();
+        self.entries.push_back((path.to_string(), max, size, Arc::clone(&img)));
+        while self.bytes > Self::BUDGET && self.entries.len() > 1 {
+            let (.., old) = self.entries.pop_front().unwrap();
+            self.bytes -= old.rgba.len();
+        }
+        Ok((img, size))
+    }
+}
+
 pub struct LayerBake {
     pub base_color: Image,
     pub metallic_roughness: Image,
     pub normal: Option<Image>,
+}
+
+/// TerrainLiteFillDeferred's layer weights (red, green, blue, black) from the vertex weights and each
+/// layer's height (None: no such layer): w = max(0.01 v, v - ((1 - h) - v) / BlendingConstant),
+/// black takes 1 - r - g - b unsharpened, and the four are normalised to sum to 1.
+fn lite_weights(v: [f32; 3], h: [Option<f32>; 4], blending: [f32; 3]) -> [f32; 4] {
+    let mut w = [0.0f32; 4];
+    for k in 0..3 {
+        if let Some(h) = h[k] {
+            let v = v[k].max(0.0);
+            w[k] = (0.01 * v).max(v - ((1.0 - h) - v) / blending[k].max(1e-3));
+        }
+    }
+    if h[3].is_some() {
+        w[3] = (1.0 - v[0] - v[1] - v[2]).max(0.0);
+    }
+    let sum: f32 = w.iter().sum();
+    if sum > 0.0 {
+        w.map(|x| x / sum)
+    } else {
+        // shortcut: nothing weighted (no black layer under zero vertex weights) falls back to the first layer
+        let first = h.iter().position(Option::is_some).unwrap_or(3);
+        std::array::from_fn(|k| f32::from(u8::from(k == first)))
+    }
+}
+
+/// The tangent-space normal's x and y (y flipped like the normal maps) from TerrainFillDeferred's
+/// occlusion-map texel: the shader sums the Half-Life 2 basis weighted by its three channels.
+fn basis_normal(w: [f32; 3]) -> [f32; 2] {
+    const B: [[f32; 3]; 3] = [[0.816_497, 0.0, 0.577_35], [-0.408_248, std::f32::consts::FRAC_1_SQRT_2, 0.577_35], [-0.408_248, -std::f32::consts::FRAC_1_SQRT_2, 0.577_35]];
+    let n: [f32; 3] = std::array::from_fn(|j| w[0] * B[0][j] + w[1] * B[1][j] + w[2] * B[2][j]);
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+    [n[0] / len, -n[1] / len]
 }
 
 /// Bilinear sample at a wrapping UV.
@@ -168,22 +239,95 @@ pub fn layer_triangles(scene: &crate::scene::Scene, keep: impl Fn(usize) -> bool
         .collect()
 }
 
+/// VERTEX_AO: the shader writes the vertex AO byte (tangent.w, `LayerVertex::color[1]`) straight
+/// into the G-buffer's occlusion (CharacterFill 3346C3, PBRDetail 9120B `mov o3.w, v4.w`). Bakes it
+/// over UV0 into the metallic-roughness red channel (glTF occlusion, which like the game's AO only
+/// darkens indirect light), multiplied with any baked AO; uncovered texels are dilated from covered
+/// ones so filtering at UV seams does not bleed white. `tris` must be this material's triangles.
+pub fn apply_vertex_ao(baked: &mut Baked, tris: &[[LayerVertex; 3]]) {
+    if tris.is_empty() {
+        return;
+    }
+    let mr = baked.metallic_roughness.get_or_insert_with(|| {
+        let (w, h) = baked.base_color.as_ref().map_or((1024, 1024), |i| (i.width, i.height));
+        let mut i = Image::new(w, h);
+        let px = [255, to_u8(baked.roughness_factor), to_u8(baked.metallic_factor), 255];
+        i.rgba.as_chunks_mut::<4>().0.fill(px);
+        (baked.metallic_factor, baked.roughness_factor) = (1.0, 1.0);
+        i
+    });
+    let (w, h) = (mr.width as usize, mr.height as usize);
+    let mut ao = vec![-1.0f32; w * h];
+    for t in tris {
+        // shortcut: UV0 is taken as unique in 0..1 (wrapped by its first corner's tile); mirrored
+        // or overlapping islands keep the last triangle drawn
+        let base = [t[0].uv0[0].floor(), t[0].uv0[1].floor()];
+        let p = t.map(|v| [(v.uv0[0] - base[0]) * w as f32 - 0.5, (v.uv0[1] - base[1]) * h as f32 - 0.5]);
+        let a = t.map(|v| f32::from(v.color[1]) / 255.0);
+        let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        let lo = |k: usize| (p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).floor().max(0.0)) as usize;
+        let hi = |k: usize, n: usize| (p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(n - 1);
+        for y in lo(1)..=hi(1, h) {
+            for x in lo(0)..=hi(0, w) {
+                let (fx, fy) = (x as f32, y as f32);
+                let b1 = ((fx - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (fy - p[0][1])) / d;
+                let b2 = ((p[1][0] - p[0][0]) * (fy - p[0][1]) - (fx - p[0][0]) * (p[1][1] - p[0][1])) / d;
+                let b0 = 1.0 - b1 - b2;
+                if b0 >= -1e-4 && b1 >= -1e-4 && b2 >= -1e-4 {
+                    ao[y * w + x] = (a[0] * b0 + a[1] * b1 + a[2] * b2).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    for _ in 0..4 {
+        let prev = ao.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if prev[y * w + x] >= 0.0 {
+                    continue;
+                }
+                let n = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+                let v: Vec<f32> = n.iter().filter(|&&(i, j)| i < w && j < h).map(|&(i, j)| prev[j * w + i]).filter(|&v| v >= 0.0).collect();
+                if !v.is_empty() {
+                    ao[y * w + x] = v.iter().sum::<f32>() / v.len() as f32;
+                }
+            }
+        }
+    }
+    for (c, a) in mr.rgba.as_chunks_mut::<4>().0.iter_mut().zip(ao) {
+        c[0] = to_u8((f32::from(c[0]) / 255.0 * if a < 0.0 { 1.0 } else { a }).powf(baked.ao_power));
+    }
+    baked.occlusion = true;
+}
+
 /// Bakes a LAYERS=X2/X3 material (tileable layers blended by vertex colour) into UV1 space,
 /// rasterising the triangles that use it. None when the triangles cover no UV1 area.
 pub fn bake_layers(
     plan: &Plan,
     packages: &mut TexturePackages,
+    cache: &mut TextureCache,
     triangles: &[[LayerVertex; 3]],
     max: u32,
 ) -> Result<Option<LayerBake>> {
     let Some(l) = &plan.layers else {
         return Ok(None);
     };
-    let mut loader = Loader { packages, cache: Vec::new() };
-    let mut load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
-        p.as_deref().map(|p| loader.get(p)).transpose()
+    let max = max.clamp(1, 4096);
+    // The largest layer texture as stored, before the cache shrinks it to the bake size
+    let mut tex = 0u32;
+    let mut load = |p: &Option<String>| -> Result<Option<Arc<Image>>> {
+        p.as_deref()
+            .map(|p| {
+                let (img, size) = cache.get(packages, p, max)?;
+                tex = tex.max(size);
+                Ok(img)
+            })
+            .transpose()
     };
-    let mut maps: [[Option<Rc<Image>>; 4]; 3] = Default::default();
+    let mut maps: [[Option<Arc<Image>>; 4]; 3] = Default::default();
     for (k, m) in maps.iter_mut().enumerate() {
         *m = [load(&l.diffuse[k])?, load(&l.pack[k])?, load(&l.normal[k])?, load(&l.height[k])?];
     }
@@ -191,8 +335,24 @@ pub fn bake_layers(
         Some(g) => load(&g.height)?.map(|h| (g, h)),
         None => None,
     };
+    let macro_map = match &l.macro_normal {
+        Some(m) => load(&Some(m.map.clone()))?.map(|i| (m, i)),
+        None => None,
+    };
     // The lowest layer with maps is the base (X2: green, X3: red), the others blend over it
-    let first = (0..3).find(|&k| maps[k][0].is_some() || maps[k][1].is_some());
+    let black = match &l.black {
+        Some((d, n, uv)) => Some((load(&Some(d.clone()))?.unwrap(), load(n)?, *uv)),
+        None => None,
+    };
+    let first = (0..3).find(|&k| maps[k][0].is_some() || maps[k][1].is_some()).filter(|_| black.is_none());
+    let decode_normal = |s: [u8; 4]| {
+        let f = |j: usize| f32::from(s[j]) / 255.0;
+        if l.basis_normals {
+            basis_normal([f(0), f(1), f(2)])
+        } else {
+            [f(0) * 2.0 - 1.0, -(f(1) * 2.0 - 1.0)]
+        }
+    };
     let double = |t: [f32; 4]| [t[0] * 2.0, t[1] * 2.0, t[2] * 2.0, t[3]];
     let area = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
         ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0
@@ -203,16 +363,16 @@ pub fn bake_layers(
         return Ok(None);
     }
     // Keep the layers' texel density: the UV1 image is as many texels as UV0 x the layer size spans
-    let tex = maps.iter().flatten().flatten().map(|i| i.width.max(i.height)).max().unwrap_or(512) as f32;
+    let tex = if tex == 0 { 512.0 } else { tex as f32 };
     let tiling = l.uv_scale.iter().flatten().fold(1.0f32, |a, &b| a.max(b.abs()));
     let size = ((a0 / a1).sqrt() * tex * tiling).clamp(256.0, 4096.0) as u32;
-    let size = size.next_power_of_two().min(max.clamp(1, 4096));
+    let size = size.next_power_of_two().min(max);
     let n = size as usize * size as usize;
     let mut base = vec![[0.0f32; 3]; n];
     let mut mr = vec![[0.0f32; 2]; n];
     let mut nrm = vec![[0.0f32; 2]; n];
     let mut covered = vec![false; n];
-    let has_normal = maps.iter().any(|m| m[2].is_some());
+    let has_normal = maps.iter().any(|m| m[2].is_some()) || black.as_ref().is_some_and(|b| b.1.is_some()) || macro_map.is_some();
     for t in triangles {
         let p = t.map(|v| [v.uv1[0] * size as f32, v.uv1[1] * size as f32]);
         let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
@@ -233,10 +393,55 @@ pub fn bake_layers(
                 let lerp = |f: &dyn Fn(&LayerVertex) -> f32| b0 * f(&t[0]) + b1 * f(&t[1]) + b2 * f(&t[2]);
                 let uv = [lerp(&|v| v.uv0[0]), lerp(&|v| v.uv0[1])];
                 let weights = [lerp(&|v| f32::from(v.color[0]) / 255.0), lerp(&|v| f32::from(v.color[1]) / 255.0), lerp(&|v| f32::from(v.color[2]) / 255.0)];
-                let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, 0.5], [0.0f32; 2]);
+                let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, l.default_roughness], [0.0f32; 2]);
+                if let Some((d, n, s)) = &black {
+                    let (u, v) = (uv[0] * s[0], uv[1] * s[1]);
+                    c = sample_wrap(d, u, v).map(srgb_u8_to_linear)[..3].try_into().unwrap();
+                    nn = n.as_ref().map_or(nn, |i| decode_normal(sample_wrap(i, u, v)));
+                }
                 let mut tint = l.tints.as_ref().map_or([1.0; 4], |t| double(t.black));
                 let mut strength = 0.0f32;
-                for k in 0..3 {
+                if l.lite {
+                    let s = |i: &Arc<Image>, k: usize| match k {
+                        3 => black.as_ref().map(|b| sample_wrap(i, uv[0] * b.2[0], uv[1] * b.2[1])).unwrap_or_default(),
+                        k => sample_wrap(i, uv[0] * l.uv_scale[k][0], uv[1] * l.uv_scale[k][1]),
+                    };
+                    // Layer 3 is black; its pack-two map and pack map
+                    let maps_of = |k: usize| match k {
+                        3 => black.as_ref().map(|b| (Some(&b.0), b.1.as_ref())).unwrap_or((None, None)),
+                        k => (maps[k][0].as_ref(), maps[k][2].as_ref()),
+                    };
+                    let texels: [_; 4] = std::array::from_fn(|k| {
+                        let (two, one) = maps_of(k);
+                        two.map(|i| (s(i, k), one.map(|i| s(i, k))))
+                    });
+                    let w = lite_weights(weights, texels.map(|t| t.map(|(_, p)| p.map_or(0.0, |p| f32::from(p[3]) / 255.0))), l.blending);
+                    (c, m, nn) = ([0.0; 3], [0.0; 2], [0.0; 2]);
+                    for (t, w) in texels.iter().zip(w) {
+                        let Some((two, one)) = t else { continue };
+                        for j in 0..3 {
+                            c[j] += srgb_u8_to_linear(two[j]) * w;
+                        }
+                        m[1] += f32::from(two[3]) / 255.0 * w;
+                        if let Some(p) = one {
+                            let metal = f32::from(p[2]) / 255.0;
+                            m[0] += if plan.specular_workflow { metal_from_specular(metal) } else { metal } * w;
+                            let n = decode_normal(*p);
+                            nn[0] += n[0] * w;
+                            nn[1] += n[1] * w;
+                        }
+                    }
+                    // TERRAIN_MACRO (perm 48009): n.xy = layers.xy * MacroStrength.y + macro.xy *
+                    // dot(MacroChannelStrength, weights); its alpha is AO, not colour
+                    if let Some((mn, i)) = &macro_map {
+                        let at = if mn.uv1 { [lerp(&|v| v.uv1[0]), lerp(&|v| v.uv1[1])] } else { uv };
+                        let s = sample_wrap(i, at[0] * mn.scale[0], at[1] * mn.scale[1]);
+                        let k: f32 = (0..4).map(|j| mn.channel[j] * w[j]).sum();
+                        let mx = [f32::from(s[0]) / 255.0 * 2.0 - 1.0, -(f32::from(s[1]) / 255.0 * 2.0 - 1.0)];
+                        nn = std::array::from_fn(|j| nn[j] * mn.strength[1] + mx[j] * k);
+                    }
+                }
+                for k in (0..3).filter(|_| !l.lite) {
                     let [diffuse, pack, normal, height] = &maps[k];
                     if diffuse.is_none() && pack.is_none() {
                         continue;
@@ -256,14 +461,11 @@ pub fn bake_layers(
                         (None, Some(s)) => [srgb_u8_to_linear(s[1]); 3],
                         _ => [0.5; 3],
                     };
-                    let (metal, rough) = pk.map_or((0.0, 0.5), |s| {
+                    let (metal, rough) = pk.map_or((0.0, l.default_roughness), |s| {
                         let r = f32::from(s[0]) / 255.0;
                         (if plan.specular_workflow { metal_from_specular(r) } else { r }, f32::from(s[2]) / 255.0)
                     });
-                    let nk = normal.as_ref().map_or([0.0, 0.0], |i| {
-                        let s = sample_wrap(i, u, v);
-                        [f32::from(s[0]) / 255.0 * 2.0 - 1.0, -(f32::from(s[1]) / 255.0 * 2.0 - 1.0)]
-                    });
+                    let nk = normal.as_ref().map_or([0.0, 0.0], |i| decode_normal(sample_wrap(i, u, v)));
                     for j in 0..3 {
                         c[j] += (col[j] - c[j]) * w;
                     }
@@ -575,9 +777,11 @@ pub struct Baked {
     /// `KHR_materials_emissive_strength`: `PS:EmissiveMapAtten`.
     pub emissive_strength: f32,
     /// Base colour alpha is coverage: write alphaMode MASK.
-    pub alpha_mask: bool,
+    pub alpha_cutoff: Option<f32>,
     /// The metallic-roughness image holds occlusion in its red channel.
     pub occlusion: bool,
+    /// Occlusion is raised to this power once vertex AO is in (hair: PS:AOPower, cb61.x).
+    pub ao_power: f32,
 }
 
 /// Halves an image until its longer side is at most `max`, or a side is 1 pixel (a box filter
@@ -613,17 +817,13 @@ pub fn shrink(img: Image, max: u32) -> Image {
 /// roughness and the metalness. Only the callers that change pixels take a copy.
 struct Loader<'a> {
     packages: &'a mut TexturePackages,
-    cache: Vec<(String, Rc<Image>)>,
+    cache: &'a mut TextureCache,
+    max: u32,
 }
 
 impl Loader<'_> {
-    fn get(&mut self, path: &str) -> Result<Rc<Image>> {
-        if let Some((_, img)) = self.cache.iter().find(|(p, _)| p == path) {
-            return Ok(Rc::clone(img));
-        }
-        let img = Rc::new(Image::from_texture(&self.packages.load(path)?)?);
-        self.cache.push((path.to_string(), Rc::clone(&img)));
-        Ok(img)
+    fn get(&mut self, path: &str) -> Result<Arc<Image>> {
+        Ok(self.cache.get(self.packages, path, self.max)?.0)
     }
 
     /// A copy of a texture's pixels to change.
@@ -631,7 +831,7 @@ impl Loader<'_> {
         Ok(Image::clone(&*self.get(path)?))
     }
 
-    fn source(&mut self, s: &Source) -> Result<Option<Rc<Image>>> {
+    fn source(&mut self, s: &Source) -> Result<Option<Arc<Image>>> {
         match s {
             Source::Channel(p, _) | Source::Rgb(p) => self.get(p).map(Some),
             Source::Constant(_) => Ok(None),
@@ -656,18 +856,18 @@ fn largest<'a>(images: impl IntoIterator<Item = Option<&'a Image>>) -> Option<(u
         .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
 }
 
-pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
-    let mut loader = Loader {
-        packages,
-        cache: Vec::new(),
-    };
+pub fn bake(plan: &Plan, packages: &mut TexturePackages, cache: &mut TextureCache, max: u32) -> Result<Baked> {
+    let mut loader = Loader { packages, cache, max };
 
     // Base colour and metallic-roughness
     let albedo = loader.source(&plan.albedo)?;
     let x4 = match (&plan.char_x4, &plan.pbr_detail) {
         (Some(x), _) => Some(bake_char_x4(plan, x, &mut loader)?),
         (None, Some(d)) => Some(bake_pbr_detail(plan, d, &mut loader)?),
-        (None, None) => None,
+        (None, None) => match &plan.planet {
+            Some(p) => Some(bake_planet(p, &mut loader)?),
+            None => None,
+        },
     };
     let tint = match &plan.tint {
         Some(t) if x4.is_none() => Some((
@@ -728,6 +928,10 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
                         });
                     let mut c_lin = [0, 1, 2].map(|k| a_lin[k] * t[k]);
                     let mut alpha = 255;
+                    if let (Some(_), Source::Rgb(_), Some(i)) = (plan.alpha_cutoff, &plan.albedo, albedo.as_deref()) {
+                        // AlphaTest: the shader discards where DiffuseMap alpha < AlphaTestValue (PBRFill 1020AC0811)
+                        alpha = i.sample(x, y, w, h)[3];
+                    }
                     if let (Some(d), Some(i)) = (plan.hair_details, albedo.as_deref()) {
                         // HAIR_DETAILS: the diffuse map is depth, AO, roots, opacity
                         let p = i.sample(x, y, w, h).map(|v| f32::from(v) / 255.0);
@@ -822,12 +1026,26 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         None => (None, [0.0; 3], 1.0),
     };
 
-    let alpha_mask = (plan.hair_tint.is_some() || plan.hair_details.is_some()) && base_color.is_some();
-    let (base_color, base_color_factor, metallic_roughness, metallic_factor, roughness_factor, normal) =
+    let alpha_cutoff =
+        plan.alpha_cutoff.filter(|_| base_color.is_some() || plan.pbr_detail.is_some() || plan.char_x4.is_some());
+    let (base_color, base_color_factor, mut metallic_roughness, mut metallic_factor, mut roughness_factor, normal) =
         match x4 {
             Some((b, mr, n)) => (Some(b), [1.0; 4], Some(mr), 1.0, 1.0, Some(n)),
             None => (base_color, base_color_factor, metallic_roughness, metallic_factor, roughness_factor, normal),
         };
+    let mut occlusion = plan.char_x4.as_ref().is_some_and(|x| x.curvature > 0.0);
+    if let (Some(d), Some(i), None) = (plan.hair_details, albedo.as_deref(), &metallic_roughness) {
+        // HAIR_DETAILS occlusion (180C8001): (lerp(1, diffuse G, HairDetailsParams.y) × vertex green
+        // × sqrt(strand G))^AOPower, then per colour ao^(1 - c) with o3.w the brightest.
+        // shortcut: the tiled strand map and the per-colour lift are left out
+        let pow = if plan.vertex_ao { 1.0 } else { plan.ao_power }; // else apply_vertex_ao raises it
+        let mut mr = Image::new(i.width, i.height);
+        let (r, m) = (to_u8(roughness_factor), to_u8(metallic_factor));
+        for (o, p) in mr.rgba.as_chunks_mut::<4>().0.iter_mut().zip(i.rgba.as_chunks::<4>().0) {
+            *o = [to_u8((1.0 + (f32::from(p[1]) / 255.0 - 1.0) * d[1]).powf(pow)), r, m, 255];
+        }
+        (metallic_roughness, metallic_factor, roughness_factor, occlusion) = (Some(mr), 1.0, 1.0, true);
+    }
     Ok(Baked {
         base_color,
         base_color_factor,
@@ -838,8 +1056,9 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         emissive,
         emissive_factor,
         emissive_strength,
-        alpha_mask,
-        occlusion: plan.char_x4.as_ref().is_some_and(|x| x.curvature > 0.0),
+        alpha_cutoff,
+        occlusion,
+        ao_power: plan.ao_power,
     })
 }
 
@@ -882,7 +1101,91 @@ pub fn detail_texel(
 }
 
 /// Bakes a CharacterPBRDetailDeferred material at the size of its largest per-mesh map.
-/// shortcut: the DiffuseMap alpha test (AlphaTestClipValue) and vertex AO are not baked.
+/// shortcut: vertex AO is not baked.
+/// One PlanetPBRFlowFillDeferred texel at time 0 from its layer one and two samples (pack: R
+/// specular, G albedo, B roughness; else linear colour) and mask `h`: albedo × DiffuseColor
+/// (lerped to DiffuseColorTwo by `h`) without the specular part, specular tinted by it, and
+/// metal = sat((max(specular) - 0.08) × 3.125) lerping between the two (PS perms 5, 15, D, 1D).
+fn planet_texel(p: &Planet, s: [f32; 3], h: f32) -> ([f32; 3], f32, f32) {
+    let dc: [f32; 3] = std::array::from_fn(|j| p.colors[0][j] + (p.colors[1][j] - p.colors[0][j]) * h);
+    let (albedo, spec, rough) = if p.packmap {
+        ([s[1] * (1.0 - s[0]); 3], [s[0]; 3], s[2])
+    } else {
+        (std::array::from_fn(|j| s[j] * (1.0 - p.specular[j])), p.specular, p.roughness)
+    };
+    let k = ((spec[0] + spec[1] + spec[2]) * 0.5).clamp(0.0, 1.0);
+    let spec: [f32; 3] = std::array::from_fn(|j| spec[j] + k * (spec[j] * dc[j] - spec[j]));
+    let metal = ((spec[0].max(spec[1]).max(spec[2]) - 0.08) * 3.125).clamp(0.0, 1.0);
+    let c = std::array::from_fn(|j| albedo[j] * dc[j] + metal * (spec[j] - albedo[j] * dc[j]));
+    (c, metal, rough.max(0.04))
+}
+
+/// PlanetPBRFlowFillDeferred at time 0: each layer sampled twice along its flow (phases frac(n) and
+/// frac(n + 0.5), n the noise red) and cross-faded by 1 - 2|frac(n + 0.5) - 0.5|.
+fn bake_planet(p: &Planet, loader: &mut Loader) -> Result<(Image, Image, Image)> {
+    let opt = |l: &mut Loader, q: Option<&String>| q.map(|q| l.get(q)).transpose();
+    let noise = opt(loader, p.noise.as_ref())?;
+    let mask = opt(loader, p.mask.as_ref())?;
+    let mut layers = Vec::new();
+    for l in p.layers.iter().flatten() {
+        layers.push((l, loader.get(&l.map)?, opt(loader, l.normal.as_ref())?, opt(loader, l.flow.as_ref())?));
+    }
+    let tiles = layers.iter().map(|l| l.0.tiles[0].abs().max(l.0.tiles[1].abs())).fold(1.0f32, f32::max);
+    let tex = layers.iter().map(|l| l.1.width.max(l.1.height)).max().unwrap_or(512) as f32;
+    let size = ((tex * tiles) as u32).next_power_of_two().clamp(256, 4096.min(loader.max.max(256)));
+    let f = |v: u8| f32::from(v) / 255.0;
+    let (mut bc, mut mr, mut nm) = (Image::new(size, size), Image::new(size, size), Image::new(size, size));
+    for y in 0..size {
+        for x in 0..size {
+            let (u, v) = ((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+            let n = noise.as_ref().map_or(0.0, |i| f(sample_wrap(i, u, v)[0]));
+            let (p0, p1) = (n.fract(), (n + 0.5).fract());
+            let fade = 1.0 - 2.0 * (p1 - 0.5).abs();
+            // Per layer: the map's rgb (pack: raw R, B; albedo linear) and the normal's xy
+            let sampled: Vec<([f32; 3], [f32; 2])> = layers
+                .iter()
+                .map(|(l, map, normal, flow)| {
+                    let fl = flow.as_ref().map_or([0.0; 2], |i| {
+                        let s = sample_wrap(i, u * l.flow_tiles[0], v * l.flow_tiles[1]);
+                        [f(s[0]) * 2.0 - 1.0, f(s[1]) * 2.0 - 1.0]
+                    });
+                    let at = |ph: f32| {
+                        let (su, sv) = (u * l.tiles[0] + fl[0] * ph * l.amount, v * l.tiles[1] + fl[1] * ph * l.amount);
+                        let m = sample_wrap(map, su, sv);
+                        let c = if p.packmap {
+                            [f(m[0]), srgb_u8_to_linear(m[1]), f(m[2])]
+                        } else {
+                            [0, 1, 2].map(|j| srgb_u8_to_linear(m[j]))
+                        };
+                        let nn = normal.as_ref().map_or([0.0; 2], |i| {
+                            let s = sample_wrap(i, su, sv);
+                            [f(s[0]) * 2.0 - 1.0, f(s[1]) * 2.0 - 1.0]
+                        });
+                        (c, nn)
+                    };
+                    let (a, b) = (at(p1), at(p0));
+                    (std::array::from_fn(|j| b.0[j] + fade * (a.0[j] - b.0[j])), std::array::from_fn(|j| b.1[j] + fade * (a.1[j] - b.1[j])))
+                })
+                .collect();
+            let h = if sampled.len() > 1 { mask.as_ref().map_or(0.0, |i| f(sample_wrap(i, u, v)[0])) } else { 0.0 };
+            let (mut s, mut nn): ([f32; 3], [f32; 2]) = sampled[0];
+            if let Some(two) = sampled.get(1) {
+                s = std::array::from_fn(|j| s[j] + h * (two.0[j] - s[j]));
+                nn = std::array::from_fn(|j| nn[j] + h * (two.1[j] - nn[j]));
+            }
+            let (c, metal, rough) = planet_texel(p, s, h);
+            let c = c.map(|v| to_u8(linear_to_srgb(v.clamp(0.0, 1.0))));
+            bc.put(x, y, [c[0], c[1], c[2], 255]);
+            mr.put(x, y, [255, to_u8(rough), to_u8(metal), 255]);
+            let z = (1.0 - nn[0] * nn[0] - nn[1] * nn[1]).max(0.0).sqrt();
+            let len = (nn[0] * nn[0] + nn[1] * nn[1] + z * z).sqrt().max(1e-6);
+            let o = [nn[0], nn[1], z].map(|c| to_u8(c / len * 0.5 + 0.5));
+            nm.put(x, y, [o[0], 255 - o[1], o[2], 255]);
+        }
+    }
+    Ok((bc, mr, nm))
+}
+
 fn bake_pbr_detail(plan: &Plan, d: &PbrDetail, loader: &mut Loader) -> Result<(Image, Image, Image)> {
     let opt = |l: &mut Loader, p: &Option<String>| p.as_deref().map(|p| l.get(p)).transpose();
     let pack = loader.get(&d.macro_pack)?;
@@ -918,7 +1221,11 @@ fn bake_pbr_detail(plan: &Plan, d: &PbrDetail, loader: &mut Loader) -> Result<(I
             let pk = [p[0], p[1], p[2]].map(srgb_u8_to_linear);
             let (c, metal, rough) = detail_texel(d, t, pk, albedo.map(|a| [a[0], a[1], a[2]]), cav, un, wt);
             let c = c.map(|v| to_u8(linear_to_srgb(v.clamp(0.0, 1.0))));
-            bc.put(x, y, [c[0], c[1], c[2], 255]);
+            let a = match (plan.alpha_cutoff, diffuse.as_ref()) {
+                (Some(_), Some(i)) => i.sample(x, y, w, h)[3],
+                _ => 255,
+            };
+            bc.put(x, y, [c[0], c[1], c[2], a]);
             mr.put(x, y, [255, to_u8(rough), to_u8(metal), 255]);
             // Layer normals: red faded by u, then green, blue, alpha over it; added to the mesh normal
             let mut n = [l[0][0] * (1.0 - un), l[0][1] * (1.0 - un)];
@@ -1031,6 +1338,7 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
     let details = opt(loader, &x.details)?;
     let mmask = opt(loader, &x.material_mask)?;
     let normal = opt(loader, &plan.normal)?;
+    let opacity = opt(loader, &x.opacity)?;
     let pack: Vec<_> = x.pack.iter().map(|p| opt(loader, p)).collect::<Result<_>>()?;
     let lnorm: Vec<_> = x.normal.iter().map(|p| opt(loader, p)).collect::<Result<_>>()?;
     let (w, h) = largest([mask.as_deref(), details.as_deref(), mmask.as_deref(), normal.as_deref()])
@@ -1062,12 +1370,13 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
             };
             let (c, metal, rough) = x4_texel(x, &tints, base, &s);
             let c = c.map(|v| to_u8(linear_to_srgb(v.clamp(0.0, 1.0))));
-            bc.put(xx, y, [c[0], c[1], c[2], 255]);
+            let a = opacity.as_ref().map_or(255, |i| i.sample(xx, y, w, h)[0]);
+            bc.put(xx, y, [c[0], c[1], c[2], a]);
             // Occlusion (G-buffer o3.w): lerp(1, details blue, CurvatureStrength)
             let ao = 1.0 + (det[2] - 1.0) * x.curvature;
             mr.put(xx, y, [to_u8(ao), to_u8(rough), to_u8(metal), 255]);
             // Normals: DirectX tangent space, xy from each map's red and green
-            let xy = |i: Option<&Rc<Image>>, k: usize| {
+            let xy = |i: Option<&Arc<Image>>, k: usize| {
                 i.map_or([0.0; 2], |i| {
                     let [su, sv] = x.uv_scale[k];
                     let p = sample_wrap(i, u * su, v * sv);
@@ -1100,6 +1409,41 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planet_texel_follows_the_flow_shader() {
+        let p = Planet {
+            layers: [None, None],
+            noise: None,
+            mask: None,
+            packmap: true,
+            colors: [[0.5, 1.0, 1.0], [1.0; 3]],
+            specular: [0.0; 3],
+            roughness: 1.0,
+        };
+        // No specular: albedo x DiffuseColor, not metal, roughness from blue (at least 0.04)
+        assert_eq!(planet_texel(&p, [0.0, 0.8, 0.0], 0.0), ([0.4, 0.8, 0.8], 0.0, 0.04));
+        // Specular 1: fully metal, coloured by DiffuseColor
+        let (c, metal, _) = planet_texel(&p, [1.0, 0.8, 0.5], 0.0);
+        assert_eq!((c, metal), ([0.5, 1.0, 1.0], 1.0));
+    }
+
+    #[test]
+    fn lite_weights_normalise_with_black_underneath() {
+        // No vertex weight: black alone
+        assert_eq!(lite_weights([0.0; 3], [Some(0.5), None, None, Some(0.0)], [0.1; 3]), [0.0, 0.0, 0.0, 1.0]);
+        // Red at 0.5 with height 1 sharpens to 0.5 + 0.5 / 0.5 = 1.5 against black 0.5
+        let w = lite_weights([0.5, 0.0, 0.0], [Some(1.0), None, None, Some(0.0)], [0.5; 3]);
+        assert!((w[0] - 0.75).abs() < 1e-6 && (w[3] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn basis_normal_of_equal_weights_is_flat() {
+        let n = basis_normal([0.5; 3]);
+        assert!(n[0].abs() < 1e-5 && n[1].abs() < 1e-5);
+        let x = basis_normal([1.0, 0.0, 0.0]);
+        assert!((x[0] - 0.816_497).abs() < 1e-4 && x[1].abs() < 1e-6);
+    }
 
     #[test]
     fn tint_chain_lerps_each_mask() {
@@ -1221,8 +1565,12 @@ mod tests {
             char_x4: None,
             pbr_detail: None,
             char_emission: None,
+            alpha_cutoff: None,
+            vertex_ao: false,
+            ao_power: 1.0,
+            planet: None,
         };
-        let b = bake(&plan, &mut packages).unwrap();
+        let b = bake(&plan, &mut packages, &mut TextureCache::default(), u32::MAX).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let mut all = Vec::new();
         for img in [&b.base_color, &b.metallic_roughness, &b.normal, &b.emissive] {
@@ -1418,6 +1766,7 @@ mod tests {
             clamp_tint: 0.0,
             macro_roughness: true,
             curvature: 0.0,
+            opacity: None,
         };
         let tints = [[0.25, 0.25, 0.25], [0.5, 0.0, 0.0], [0.0; 3], [0.0; 3]];
         // Red layer only (spec workflow, spec 0.04, grey 0.5, rough 0.3), clean, tinted by T1
@@ -1487,5 +1836,36 @@ mod tests {
         // Iris centre with dark diffuse green: k = 0, outer tint
         let c = eye_texel(&e, [0.5, 0.5], [0.2, 0.0, 0.2]);
         assert!((c[0] - 0.2).abs() < 1e-5, "{c:?}");
+    }
+
+    #[test]
+    fn vertex_ao_bakes_over_uv0_into_occlusion() {
+        let v = |u: f32, w: f32, ao: u8| LayerVertex { uv0: [u, w], uv1: [0.0; 2], color: [0, ao, 0, 0] };
+        // Lower-left half of the square at AO 0.5; the rest is dilated from it
+        let tris = [[v(0.0, 0.0, 128), v(1.0, 1.0, 128), v(0.0, 1.0, 128)]];
+        let mut b = Baked {
+            base_color: Some(Image::new(4, 4)),
+            base_color_factor: [1.0; 4],
+            metallic_roughness: None,
+            metallic_factor: 0.2,
+            roughness_factor: 0.6,
+            normal: None,
+            emissive: None,
+            emissive_factor: [0.0; 3],
+            emissive_strength: 1.0,
+            alpha_cutoff: None,
+            occlusion: false,
+            ao_power: 1.0,
+        };
+        apply_vertex_ao(&mut b, &tris);
+        let mr = b.metallic_roughness.as_ref().unwrap();
+        assert!(b.occlusion && b.roughness_factor == 1.0);
+        assert_eq!(mr.sample(0, 3, 4, 4)[..3], [128, to_u8(0.6), to_u8(0.2)]);
+        assert_eq!(mr.sample(3, 0, 4, 4)[0], 128, "dilated");
+        // Hair: AOPower 0.5 takes the square root
+        b.metallic_roughness = None;
+        b.ao_power = 0.5;
+        apply_vertex_ao(&mut b, &tris);
+        assert_eq!(b.metallic_roughness.as_ref().unwrap().sample(0, 3, 4, 4)[0], to_u8((128.0f32 / 255.0).sqrt()));
     }
 }

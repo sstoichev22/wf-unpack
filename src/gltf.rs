@@ -35,7 +35,8 @@ pub struct Material {
     /// `KHR_materials_emissive_strength`, written when it is not 1.
     pub emissive_strength: f32,
     /// alphaMode MASK (cutoff 0.5, double-sided), for hair and fur cards.
-    pub alpha_mask: bool,
+    /// alphaMode MASK with this alphaCutoff (double-sided, like the game's alpha-tested cards).
+    pub alpha_cutoff: Option<f32>,
     /// alphaMode BLEND (double-sided): effect surfaces whose base colour alpha is coverage.
     pub alpha_blend: bool,
     /// KHR_texture_transform (scale, offset) on every UV0 texture: tiling the bake left out.
@@ -60,7 +61,7 @@ impl Material {
             roughness_factor: 0.6,
             emissive_factor: [1.0; 3],
             emissive_strength: 1.0,
-            alpha_mask: false,
+            alpha_cutoff: None,
             alpha_blend: false,
             uv_transform: None,
             vertex_tints: None,
@@ -245,9 +246,9 @@ pub fn write_animated(
         if let Some(p) = &m.path {
             mat["extras"] = json!({"path": p});
         }
-        if m.alpha_mask {
+        if let Some(c) = m.alpha_cutoff {
             mat["alphaMode"] = json!("MASK");
-            mat["alphaCutoff"] = json!(0.5);
+            mat["alphaCutoff"] = json!(c);
             mat["doubleSided"] = json!(true);
         }
         if m.alpha_blend {
@@ -507,9 +508,9 @@ impl LevelWriter {
         if let Some(p) = &m.path {
             mat["extras"] = json!({"path": p});
         }
-        if m.alpha_mask {
+        if let Some(c) = m.alpha_cutoff {
             mat["alphaMode"] = json!("MASK");
-            mat["alphaCutoff"] = json!(0.5);
+            mat["alphaCutoff"] = json!(c);
             mat["doubleSided"] = json!(true);
         }
         if m.alpha_blend {
