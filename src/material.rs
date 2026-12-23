@@ -263,6 +263,26 @@ fn gradient_tint(m: &Material, height: Option<String>) -> Option<GradientTint> {
     })
 }
 
+/// CharacterPBRDetailDeferred LAYERS=X3/X4: a per-mesh pack map (R specular or metal, G grey albedo,
+/// B roughness, alpha the four tint masks in quadrants) detailed by tileable normal maps whose alpha is
+/// a micro cavity, blended by TX:DetailMask (DETAIL_MASK_RGBA) or else by the tint quadrants. Order of
+/// every `[_; 4]`: red, green, blue, alpha; the first is faded out where the mask's red is clear.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PbrDetail {
+    pub macro_pack: String,
+    pub detail_mask: Option<String>,
+    /// DIFFUSE_MAP: TX:DiffuseMap replaces the pack map's grey albedo.
+    pub diffuse: Option<String>,
+    pub normal: [Option<String>; 4],
+    /// PS:UvScaleRedGreen / UvScaleBlueAlpha.
+    pub uv_scale: [[f32; 2]; 4],
+    pub normal_strength: [f32; 4],
+    /// PS:MicroCavityAoStrength, MicroCavityRoughnessMultiplier, MicroCavitySpecularMultiplier.
+    pub cavity: [[f32; 4]; 3],
+    /// SPECULARMAP_IS_METALMAP: the pack map's red is metalness rather than specular.
+    pub metal: bool,
+}
+
 /// CharacterFillDeferred LAYERS=X4: four tileable materials (black, red, green, blue) blended by the
 /// tint or material mask, weathered by the per-mesh details map (R scratch, G grime, A macro roughness).
 /// Order of every `[_; 4]`: black, red, green, blue; `[_; 5]` adds the untintable values last.
@@ -295,6 +315,8 @@ pub struct CharX4 {
     pub clamp_tint: f32,
     /// MACRO_ROUGHNESS: the details map's alpha is a roughness floor.
     pub macro_roughness: bool,
+    /// `PS:CurvatureStrength` (0 with `VERTEX_AO`): occlusion is lerp(1, details blue, this).
+    pub curvature: f32,
 }
 
 /// Where the four tint mask layers are stored.
@@ -350,6 +372,11 @@ pub struct Plan {
     pub unsupported: Vec<String>,
     /// `PS:HairTintColor`: hair/fur cards, white strands on black; luminance is coverage, colour is this tint.
     pub hair_tint: Option<[f32; 3]>,
+    /// `DETAILING=HAIR_DETAILS` (HairFillDeferred 180C8001): `PS:HairDetailsParams`, the strengths of
+    /// the diffuse map's depth (R), AO (G), roots (B) and opacity (A) channels.
+    pub hair_details: Option<[f32; 4]>,
+    /// `DETAILING=EYE_TINT` (EyeFillDeferred 18361): see [`EyeTint`].
+    pub eye_tint: Option<EyeTint>,
     /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
     /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
     pub vertex_tints: Option<VertexTints>,
@@ -358,6 +385,31 @@ pub struct Plan {
     pub layers: Option<Layers>,
     /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
     pub char_x4: Option<CharX4>,
+    /// CharacterPBRDetailDeferred X3/X4 detailing; `tint` then holds the pack map's alpha quadrants.
+    pub pbr_detail: Option<PbrDetail>,
+    /// CharacterFillDeferred emission (its red channel always, Lo/Hi always; see [`CharEmission`]).
+    pub char_emission: Option<CharEmission>,
+}
+
+/// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
+/// `PS:TintColor0` (outer) and `PS:TintColor1` (inner, picked by the diffuse map's green); the
+/// albedo loses what `PS:SpecularColor` reflects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeTint {
+    pub outer: [f32; 3],
+    pub inner: [f32; 3],
+    pub iris_radius: f32,
+    pub specular: [f32; 3],
+}
+
+/// How CharacterFillDeferred colours its emissive map (pixel shader permutations 3624F, 362CF).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharEmission {
+    /// `PS:EmissiveTintColorLo.w`: how far the colour follows the map value from Hi towards Lo.
+    pub lo_w: f32,
+    /// `EMISSIVE_MASK`: (`PS:EmissivePan.z`, `PS:EmissiveMaskBlend`); the green channel, tiled by the
+    /// first and panned over time, masks the emission. The bake takes the frame at time 0.
+    pub mask: Option<(f32, f32)>,
 }
 
 impl Plan {
@@ -494,7 +546,9 @@ impl Plan {
             {
                 albedo = Source::Channel(t, 1);
             }
-            if albedo != Source::Constant(1.0) {
+            // HairFillDeferred's DiffuseMap is its only colour map, not a layer
+            let hair = m.get("Shader2").is_some_and(|s| s.ends_with("/HairFillDeferred.hlsl"));
+            if albedo != Source::Constant(1.0) && !hair {
                 unsupported.push("environment layers (first layer only)".into());
             }
             normal = normal.or_else(|| {
@@ -505,7 +559,29 @@ impl Plan {
         }
         // Character X4 layering (newer frames): four tileable layers blended by TX:CharacterTintMask,
         // with the per-mesh detail map's blue channel as AO. Approximate as AO-shaded grey tinted per layer.
-        let x4_mask = (char_layers)
+        let pbr_detail = (char_layers
+            && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterPBRDetailDeferred.hlsl")))
+        .then(|| tex("MacroPackMap"))
+        .flatten()
+        .map(|macro_pack| {
+            const L: [&str; 4] = ["Red", "Green", "Blue", "Alpha"];
+            let c = |k: &str| m.color(&format!("PS:{k}")).unwrap_or([1.0; 4]);
+            let (rg, ba) = (c("UvScaleRedGreen"), c("UvScaleBlueAlpha"));
+            PbrDetail {
+                macro_pack,
+                detail_mask: (m.get("DETAIL_MASK").is_some_and(|v| v != "NONE"))
+                    .then(|| tex("DetailMask"))
+                    .flatten(),
+                diffuse: m.flag("DIFFUSE_MAP").then(|| tex("DiffuseMap")).flatten(),
+                normal: L.map(|l| tex(&format!("{l}NormalMap"))),
+                uv_scale: [[rg[0], rg[1]], [rg[2], rg[3]], [ba[0], ba[1]], [ba[2], ba[3]]],
+                normal_strength: c("LayerNormalStrength"),
+                cavity: ["AoStrength", "RoughnessMultiplier", "SpecularMultiplier"]
+                    .map(|k| c(&format!("MicroCavity{k}"))),
+                metal: m.flag("SPECULARMAP_IS_METALMAP"),
+            }
+        });
+        let x4_mask = (char_layers && pbr_detail.is_none())
             .then(|| {
                 tex("CharacterTintMask")
                     .or_else(|| tex("DetailMask"))
@@ -516,6 +592,9 @@ impl Plan {
             && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterFillDeferred.hlsl")))
         .then(|| char_x4(m, &tex))
         .filter(|x| x.pack.iter().any(Option::is_some));
+        if pbr_detail.is_some() {
+            normal = normal.or_else(|| tex("NormalMap"));
+        }
         if albedo == Source::Constant(1.0) && x4_mask.is_some() && char_x4.is_none() {
             if let Some(d) = tex("DetailsAoMap").or_else(|| tex("MacroPackMap")) {
                 albedo = Source::Channel(d, 2);
@@ -567,7 +646,10 @@ impl Plan {
             _ if char_layers && tex("MacroPackMap").is_some() => {
                 tint_from(tex("MacroPackMap"), MaskLayout::PackAlphaQuadrants)
             }
-            Some("TINT_MASK") => tint_from(tex("TintMask"), MaskLayout::Channels),
+            // HairFillDeferred TINT_MASK_LIGHTMAP blends BaseTintColor to TintColor0-3 by the
+            // TintMask's RGBA like TINT_MASK (permutation 180C8001)
+            Some("TINT_MASK" | "TINT_MASK_LIGHTMAP") => tint_from(tex("TintMask"), MaskLayout::Channels),
+            Some("HAIR_DETAILS" | "EYE_TINT") => None,
             Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
                 if m.get("DETAILING") == Some("TINT_MASK_PACK_MAP_BLEND") {
@@ -597,23 +679,45 @@ impl Plan {
             }
             _ => None,
         };
+        // CharacterFillDeferred has no EMISSIVE_COMPRESSION or EMISSIVE_FX keys: it always reads
+        // the red channel and colours it from Lo to Hi
+        // (CharacterPBRDetailDeferred colours it the same way: permutation 295E1B)
+        let char_fill = m.get("Shader2").is_some_and(|s| {
+            s.ends_with("/CharacterFillDeferred.hlsl") || s.ends_with("/CharacterPBRDetailDeferred.hlsl")
+        });
+        let multi_tint_emission = char_fill || m.get("EMISSIVE_FX") == Some("EMISSIVE_MULTI_TINT");
         let emissive = (m.flag("EMISSIVE_MAP") || m.flag("Emissive"))
             .then(|| tex("EmissiveMap"))
             .flatten()
             .map(|t| {
-                let single = m.get("EMISSIVE_COMPRESSION") == Some("EC_COMPONENT");
+                let single = char_fill || m.get("EMISSIVE_COMPRESSION") == Some("EC_COMPONENT");
                 let color = m
                     .color("PS:EmissiveTintColorHi")
-                    .filter(|_| m.get("EMISSIVE_FX") == Some("EMISSIVE_MULTI_TINT"))
+                    .filter(|_| multi_tint_emission)
                     .or_else(|| m.color("PS:EmissiveTintColor"))
                     .unwrap_or([1.0; 4]);
                 (t, single, [color[0], color[1], color[2]])
             });
         Plan {
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
+            hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
+                .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
+            eye_tint: (m.get("DETAILING") == Some("EYE_TINT")).then(|| {
+                let c = |k: &str, d: [f32; 4]| {
+                    let c = m.color(k).unwrap_or(d);
+                    [c[0], c[1], c[2]]
+                };
+                EyeTint {
+                    outer: c("PS:TintColor0", [0.5; 4]),
+                    inner: c("PS:TintColor1", [0.5; 4]),
+                    iris_radius: m.float("PS:IrisRadius").unwrap_or(0.17),
+                    specular: c("PS:SpecularColor", [0.0; 4]),
+                }
+            }),
             vertex_tints,
             layers,
             char_x4,
+            pbr_detail,
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: m
@@ -625,7 +729,14 @@ impl Plan {
             specular_workflow,
             normal,
             emissive,
-            multi_tint_emission: m.get("EMISSIVE_FX") == Some("EMISSIVE_MULTI_TINT"),
+            multi_tint_emission,
+            char_emission: char_fill.then(|| CharEmission {
+                lo_w: m.color("PS:EmissiveTintColorLo").map_or(0.0, |c| c[3]),
+                mask: m.flag("EMISSIVE_MASK").then(|| {
+                    let pan = m.color("PS:EmissivePan").map_or(1.0, |c| c[2]);
+                    (pan, m.float("PS:EmissiveMaskBlend").unwrap_or(1.0))
+                }),
+            }),
             emissive_lo: m
                 .color("PS:EmissiveTintColorLo")
                 .map_or([1.0; 3], |c| [c[0], c[1], c[2]]),
@@ -681,6 +792,8 @@ fn char_x4(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> CharX4 {
         grime_specular_addition: f("GrimeSpecularAdditionStrength", 0.2),
         clamp_tint: f("ClampTintColor", 1.0),
         macro_roughness: m.flag("MACRO_ROUGHNESS"),
+        // VERTEX_AO takes occlusion from the vertex colour alpha instead (permutation 3346C3)
+        curvature: if m.flag("VERTEX_AO") { 0.0 } else { f("CurvatureStrength", 0.0) },
     }
 }
 

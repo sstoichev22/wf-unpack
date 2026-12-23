@@ -19,6 +19,8 @@ pub enum Slot {
     MetallicRoughness,
     Normal,
     Emissive,
+    /// glTF occlusion (red channel), usually the metallic-roughness image itself.
+    Occlusion,
 }
 
 #[derive(Clone, Debug)]
@@ -232,6 +234,7 @@ pub fn write_animated(
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
                 Slot::MetallicRoughness => pbr["metallicRoughnessTexture"] = tex,
                 Slot::Normal => mat["normalTexture"] = tex,
+                Slot::Occlusion => mat["occlusionTexture"] = tex,
                 Slot::Emissive => {
                     mat["emissiveTexture"] = tex;
                     mat["emissiveFactor"] = json!(m.emissive_factor);
@@ -478,6 +481,7 @@ impl LevelWriter {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
                 Slot::MetallicRoughness => pbr["metallicRoughnessTexture"] = tex,
                 Slot::Normal => mat["normalTexture"] = tex,
+                Slot::Occlusion => mat["occlusionTexture"] = tex,
                 Slot::Emissive => {
                     mat["emissiveTexture"] = tex;
                     mat["emissiveFactor"] = json!(m.emissive_factor);

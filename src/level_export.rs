@@ -155,7 +155,12 @@ impl Materials<'_> {
                             _ => img.to_png(),
                         };
                         match png.and_then(|p| Ok(fs::write(self.out_dir.join(&file), p)?)) {
-                            Ok(()) => mat.images.push((slot, file)),
+                            Ok(()) => {
+                                if slot == Slot::MetallicRoughness && baked.occlusion {
+                                    mat.images.push((Slot::Occlusion, file.clone()));
+                                }
+                                mat.images.push((slot, file))
+                            }
                             Err(e) => report
                                 .material_failures
                                 .push((path.to_string(), format!("{e:#}"))),
