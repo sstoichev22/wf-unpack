@@ -103,7 +103,7 @@ impl Materials<'_> {
         *self
             .layered
             .entry(path.to_string())
-            .or_insert_with(|| baker.plan(path, path).is_ok_and(|p| p.layers.is_some()))
+            .or_insert_with(|| baker.plan(path, path).is_ok_and(|p| p.layers.is_some() || p.vertex_ao))
     }
 
     /// The glTF material for a resolved material path; `layer` (model index and its geometry
@@ -136,11 +136,17 @@ impl Materials<'_> {
             _ => None,
         };
         let Some(b) = bake else {
-            let i = match self.cache.get(path) {
-                Some(&i) => i,
-                None => {
-                    let mat = self.plain(path, false, report);
+            // Vertex-AO materials bake the model's vertex colour into occlusion: one per model
+            let ao = layer.as_ref().map(|(_, t)| t.as_slice()).filter(|_| self.needs_vertex_ao(path));
+            let i = match (self.cache.get(path), ao) {
+                (Some(&i), None) => i,
+                (_, None) => {
+                    let mat = self.plain(path, false, None, report);
                     self.add(w, path.to_string(), &mat, report)
+                }
+                (_, Some(tris)) => {
+                    let mat = self.plain(path, false, Some(tris), report);
+                    self.add(w, key.clone(), &mat, report)
                 }
             };
             self.cache.insert(key, i);
@@ -157,7 +163,7 @@ impl Materials<'_> {
             return i;
         }
         // The layer bake replaces base colour, metallic-roughness and normal; the rest is the material's own
-        let mut mat = self.plain(path, true, report);
+        let mut mat = self.plain(path, true, None, report);
         for (slot, suffix, img) in [
             (Slot::BaseColor, "base", Some(&b.base_color)),
             (Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
@@ -183,9 +189,16 @@ impl Materials<'_> {
 
     /// A material's own bake; `layered` leaves out what a layer bake replaces, which then needs
     /// no textures loaded.
-    fn plain(&mut self, path: &str, layered: bool, report: &mut ExportReport) -> GltfMaterial {
+    /// Whether `path` is a vertex-AO material without layers (its bake needs the model's triangles).
+    fn needs_vertex_ao(&mut self, path: &str) -> bool {
+        self.baker.as_mut().is_some_and(|b| b.plan(path, path).is_ok_and(|p| p.vertex_ao && p.layers.is_none()))
+    }
+
+    /// `path`'s material baked alone (`layered`: only what a layer bake leaves, emissive and the
+    /// like), with vertex AO from `ao`'s triangles when given; cached when it has no `ao`.
+    fn plain(&mut self, path: &str, layered: bool, ao: Option<&[[LayerVertex; 3]]>, report: &mut ExportReport) -> GltfMaterial {
         let key = (path.to_string(), layered);
-        if let Some(m) = self.plain.get(&key) {
+        if let (Some(m), None) = (self.plain.get(&key), ao) {
             return m.clone();
         }
         let short = path.rsplit('/').next().unwrap_or(path).to_string();
@@ -197,7 +210,11 @@ impl Materials<'_> {
                         (Source::Constant(1.0), Source::Constant(1.0), Source::Constant(0.0));
                     (plan.tint, plan.normal, plan.char_x4) = (None, None, None);
                 }
-                baker.bake_max(&plan, self.opts.max_texture.unwrap_or(u32::MAX))
+                let mut baked = baker.bake_max(&plan, self.opts.max_texture.unwrap_or(u32::MAX))?;
+                if let Some(tris) = ao.filter(|_| plan.vertex_ao && plan.layers.is_none()) {
+                    crate::pbr::apply_vertex_ao(&mut baked, tris);
+                }
+                Ok(baked)
             }),
             None => return mat,
         };
@@ -211,6 +228,11 @@ impl Materials<'_> {
                 ] {
                     if let Some(img) = img {
                         self.write(path, suffix, img, &mut mat, slot, report);
+                        // Occlusion rides in the metallic-roughness image's red channel
+                        if slot == Slot::MetallicRoughness && baked.occlusion {
+                            let file = mat.images.last().map(|i| i.1.clone()).unwrap_or_default();
+                            mat.images.push((Slot::Occlusion, file));
+                        }
                     }
                 }
                 mat.base_color_factor = baked.base_color_factor;
@@ -218,11 +240,13 @@ impl Materials<'_> {
                 mat.roughness_factor = baked.roughness_factor;
                 mat.emissive_factor = baked.emissive_factor;
                 mat.emissive_strength = baked.emissive_strength;
-                mat.alpha_mask = baked.alpha_mask;
+                mat.alpha_cutoff = baked.alpha_cutoff;
             }
             Err(e) => report.material_failures.push((path.to_string(), format!("{e:#}"))),
         }
-        self.plain.insert(key, mat.clone());
+        if ao.is_none() {
+            self.plain.insert(key, mat.clone());
+        }
         mat
     }
 

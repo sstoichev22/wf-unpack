@@ -112,6 +112,10 @@ enum Command {
         /// also write the meshes it attaches to bones (`AutoSimChildren`), such as armour plates
         #[arg(long)]
         entity: Option<String>,
+        /// Write the raw vertex colours (RGBA) as COLOR_0, e.g. for effect meshes whose materials
+        /// use them as masks
+        #[arg(long)]
+        vertex_colors: bool,
         #[arg(long, default_value = DEFAULT_GAME_DIR)]
         game: PathBuf,
     },
@@ -556,8 +560,11 @@ fn main() -> Result<()> {
             suit,
             materials,
             entity,
+            vertex_colors,
             game,
-        } => model_cmd(
+        } => {
+            gltf::RAW_VERTEX_COLORS.store(vertex_colors, std::sync::atomic::Ordering::Relaxed);
+            model_cmd(
             &expand_home(&game),
             &path,
             out.as_deref(),
@@ -567,7 +574,8 @@ fn main() -> Result<()> {
             suit.as_deref(),
             materials.as_deref(),
             entity.as_deref(),
-        ),
+        )
+        }
         Command::Palette { suit, game } => lighting_cmd::palette_cmd(&expand_home(&game), &suit),
         Command::Anim {
             target,
@@ -978,7 +986,7 @@ fn auto_materials(
     let mut done: HashMap<&str, gltf::Material> = HashMap::new();
     let mut result = Vec::new();
     for i in 0..meshes {
-        let (Some(name), Some(path)) = (names.get(i), resolved.get(i)) else {
+        let (Some(name), Some(path)) = (names.get(i).filter(|n| !n.is_empty()), resolved.get(i)) else {
             result.push(gltf::Material::named("material"));
             continue;
         };
@@ -987,6 +995,7 @@ fn auto_materials(
             continue;
         }
         let mut mat = gltf::Material::named(short(name));
+        mat.path = Some(path.clone());
         let plan = match baker.plan(model_path, name).map(|mut p| {
             if let Some(o) = palette {
                 p.apply_palette(o);
@@ -1002,7 +1011,12 @@ fn auto_materials(
             }
         };
         eprintln!("material {}: {}", plan.name, describe_plan(&plan));
-        let baked = baker.bake(&plan)?;
+        let mut baked = baker.bake(&plan)?;
+        // Vertex AO follows this model's geometry: its metallic-roughness file is per model
+        let ao_model = plan.vertex_ao && plan.layers.is_none();
+        if ao_model {
+            pbr::apply_vertex_ao(&mut baked, &pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path)));
+        }
         for (slot, suffix, img) in [
             (gltf::Slot::BaseColor, "base", &baked.base_color),
             (
@@ -1014,8 +1028,14 @@ fn auto_materials(
             (gltf::Slot::Emissive, "emissive", &baked.emissive),
         ] {
             if let Some(img) = img {
-                let file = format!("{}_{suffix}.png", stems[path.as_str()]);
+                let mut file = format!("{}_{suffix}.png", stems[path.as_str()]);
+                if ao_model && slot == gltf::Slot::MetallicRoughness {
+                    file = format!("{}_{file}", material::output_stem(model_path.trim_end_matches(".fbx")));
+                }
                 fs::write(out.join(&file), img.to_png()?)?;
+                if slot == gltf::Slot::MetallicRoughness && baked.occlusion {
+                    mat.images.push((gltf::Slot::Occlusion, file.clone()));
+                }
                 mat.images.push((slot, file));
             }
         }
@@ -1024,7 +1044,7 @@ fn auto_materials(
         mat.roughness_factor = baked.roughness_factor;
         mat.emissive_factor = baked.emissive_factor;
         mat.emissive_strength = baked.emissive_strength;
-        mat.alpha_mask = baked.alpha_mask;
+        mat.alpha_cutoff = baked.alpha_cutoff;
         mat.vertex_tints = plan.vertex_tints.clone();
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
@@ -1053,6 +1073,70 @@ fn auto_materials(
                 None => eprintln!("material {}: no UV1 area; first layer only", plan.name),
             }
         }
+        if plan.arch.is_some() || plan.blend.is_some() || plan.rock.is_some() {
+            // Vertex tint stacks and pack-map blends mix UV0 and per-vertex data: bake them over UV1
+            // (unique on these meshes)
+            let g = geometry;
+            let corner = |i: u32| {
+                let i = i as usize;
+                let n = g.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                let t = g.tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                // Bitangent y of cross(n, t) * sign
+                let by = (n[2] * t[0] - n[0] * t[2]) * t[3];
+                wf_unpack::envbake::EnvVertex {
+                    uv0: g.uv0.get(i).copied().unwrap_or_default(),
+                    uv1: g.uv1.get(i).copied().unwrap_or_default(),
+                    color: g.colors.get(i).copied().unwrap_or_default(),
+                    up: [t[1], by, n[1]],
+                }
+            };
+            let triangles: Vec<[wf_unpack::envbake::EnvVertex; 3]> = g
+                .primitives
+                .iter()
+                .filter(|p| resolved.get(p.mesh) == Some(path))
+                .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
+                .collect();
+            let (baked, what) = match (&plan.arch, &plan.blend) {
+                (Some(arch), _) => (wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)?, "vertex tint stack"),
+                (_, Some(blend)) => (wf_unpack::envbake::bake_blend(blend, &mut baker.textures, &triangles)?, "pack map blend"),
+                _ => match &plan.rock {
+                    Some(rock) => (wf_unpack::envbake::bake_rock(rock, &mut baker.textures, &triangles)?, "rock detail blend"),
+                    None => unreachable!(),
+                },
+            };
+            match baked {
+                Some(b) => {
+                    let stem = &stems[path.as_str()];
+                    // Blends keep the UV0 emissive map the plain bake made; tint stacks bake their own
+                    if plan.arch.is_some() {
+                        mat.images.clear();
+                    } else {
+                        mat.images.retain(|(slot, _)| matches!(slot, gltf::Slot::Emissive));
+                    }
+                    for (slot, suffix, img) in [
+                        (gltf::Slot::BaseColor, "base", Some(&b.base_color)),
+                        (gltf::Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
+                        (gltf::Slot::Normal, "normal", Some(&b.normal)),
+                        (gltf::Slot::Emissive, "emissive", b.emissive.as_ref()),
+                    ] {
+                        if let Some(img) = img {
+                            let file = format!("{stem}_{suffix}.png");
+                            fs::write(out.join(&file), img.to_png()?)?;
+                            mat.images.push((slot, file));
+                        }
+                    }
+                    (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
+                    if plan.arch.is_some() {
+                        (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], plan.emissive_atten);
+                    }
+                    // The tint is in the bake; COLOR_0 would apply it twice
+                    mat.vertex_tints = None;
+                    (mat.layered, mat.uv1_emissive) = (true, plan.arch.is_some());
+                    eprintln!("material {}: {what} baked over UV1", plan.name);
+                }
+                None => eprintln!("material {}: no UV1 area; {what} not baked", plan.name),
+            }
+        }
         done.insert(path, mat.clone());
         result.push(mat);
     }
@@ -1064,7 +1148,13 @@ fn describe_plan(plan: &Plan) -> String {
     let short = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     format!(
         "albedo {}, tint {}, roughness {}, {} {}, normal {}, emissive {}{}",
-        if plan.char_x4.is_some() { "X4 layer blend".into() } else { describe(&plan.albedo) },
+        if plan.char_x4.is_some() {
+            "X4 layer blend".into()
+        } else if plan.pbr_detail.is_some() {
+            "PBRDetail layers".into()
+        } else {
+            describe(&plan.albedo)
+        },
         plan.tint.as_ref().map_or("none".into(), |t| format!(
             "{}{}{}",
             short(&t.mask),
@@ -1236,6 +1326,21 @@ fn model_cmd(
     let lod = used_lod;
     let mut scene = wf_unpack::scene::prepare(&model, lod, true)?;
     let mut slots = h.materials();
+    if slots.is_empty() && textures.is_empty() {
+        // No Materials= list (Deco and FX meshes): the entity drawing the model has them
+        let bin = PackagesBin::load(game)?;
+        let index = material::EntityMeshes::scan(&bin, &mut bin.texts()?)?;
+        if let Some(list) = index.materials.get(path) {
+            eprintln!("no Materials= list; using an entity's OverrideMaterial {list:?}");
+            slots = list.clone();
+        } else if let Some(list) =
+            wf_unpack::level::instance_materials(game, &HashSet::from([path.to_string()]))?.remove(path)
+        {
+            eprintln!("no Materials= list; using a level instance's OverrideMaterial {list:?}");
+            slots = list;
+        }
+    }
+    slots.resize(slots.len().max(h.meshes.len()), String::new());
     for (slot, m) in slots
         .iter_mut()
         .zip(material_overrides.unwrap_or_default().split(','))
@@ -1622,6 +1727,7 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
     head.set_nocache();
     let mut misc = Package::open(&game.join("H.Misc.toc"))?;
     let textures = TexturePackages::open(game)?;
+    let entity_meshes = material::EntityMeshes::scan(&bin, &mut texts)?;
     let entries: Vec<_> = head
         .toc
         .entries
@@ -1630,6 +1736,15 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
         .cloned()
         .collect();
 
+    // Models with no Materials= list that no entity draws: what the levels place them with
+    let wanted: HashSet<String> = entries
+        .iter()
+        .filter(|e| !entity_meshes.materials.contains_key(&e.path))
+        .filter_map(|e| head.read(e).ok().and_then(|raw| ModelHeader::parse(&raw).ok()).map(|h| (e, h)))
+        .filter(|(_, h)| h.materials().is_empty())
+        .map(|(e, _)| e.path.clone())
+        .collect();
+    let level_materials = wf_unpack::level::instance_materials(game, &wanted)?;
     let mut outcomes: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut note = |key: String, example: &str| {
         outcomes
@@ -1654,10 +1769,32 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
             continue;
         };
         models += 1;
-        let names = header.materials();
+        let mut names = header.materials();
         if names.is_empty() {
-            note("model has no Materials= list".into(), &e.path);
-            continue;
+            let lower = e.path.to_ascii_lowercase();
+            match entity_meshes.materials.get(&e.path) {
+                Some(list) => {
+                    note("no Materials= list; materials from an entity's OverrideMaterial".into(), &e.path);
+                    names = list.clone();
+                }
+                None if level_materials.contains_key(&e.path) => {
+                    note("no Materials= list; materials from a level instance".into(), &e.path);
+                    names = level_materials[&e.path].clone();
+                }
+                None => {
+                    let why = if ["referencemesh", "controlmesh", "refmesh", "/cloth/"].iter().any(|k| lower.contains(k)) {
+                        "cloth simulation proxy (not drawn)"
+                    } else if entity_meshes.helpers.contains(&e.path) {
+                        "particle emitter / cloth control shape (not drawn)"
+                    } else if lower.contains("collision") {
+                        "collision mesh (not drawn)"
+                    } else {
+                        "no entity or level gives it one"
+                    };
+                    note(format!("model has no Materials= list: {why}"), &e.path);
+                    continue;
+                }
+            }
         }
         let mut all_textured = true;
         for name in &names {
@@ -1701,13 +1838,14 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
             };
             let base = match (&plan.albedo, &plan.tint) {
                 _ if plan.char_x4.is_some() => "X4 tileable layer blend + tint mask",
+                _ if plan.pbr_detail.is_some() => "pack map + tileable detail layers + tint quadrants",
                 (Source::Rgb(_), _) => "diffuse texture",
                 (Source::Channel(..), Some(_)) => "pack map albedo + tint mask",
                 (Source::Channel(..), None) => "pack map albedo, untinted",
                 (Source::Constant(_), Some(_)) => "constant colour + tint mask",
                 (Source::Constant(_), None) => "constant colour only",
             };
-            all_textured &= !matches!(plan.albedo, Source::Constant(_)) || plan.char_x4.is_some();
+            all_textured &= !matches!(plan.albedo, Source::Constant(_)) || plan.char_x4.is_some() || plan.pbr_detail.is_some();
             note(format!("base colour: {base}"), &path);
             note(
                 format!(

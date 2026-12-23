@@ -18,7 +18,7 @@
 //! Model attribute text names materials relative to the model's folder,
 //! e.g. `PrimeGalatinePBR` next to `PrimeGalatine.fbx`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{bail, Result};
 
@@ -62,6 +62,99 @@ pub fn resolve_path(base_folder: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{base_folder}{name}")
+    }
+}
+
+/// `{a,"",Rel}` (or one bare path) as material paths resolved against `base_folder`; empty entries
+/// stay empty (they keep a slot's own material).
+pub fn path_list(base_folder: &str, value: &str) -> Vec<String> {
+    let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
+    inner
+        .split(',')
+        .map(|v| v.trim().trim_matches('"'))
+        .map(|v| if v.is_empty() { String::new() } else { resolve_path(base_folder, v) })
+        .collect()
+}
+
+/// What the entities of Packages.bin say about models that have no `Materials=` list of their own.
+#[derive(Debug, Default)]
+pub struct EntityMeshes {
+    /// Model path → slot materials: an entity draws the model (the nearest `Mesh=` of its lineage)
+    /// with the nearest `OverrideMaterial` list (or lone `Material`). An entity that names the mesh
+    /// itself wins over one that inherits it; ties go to the first entity path.
+    pub materials: BTreeMap<String, Vec<String>>,
+    /// Models named by other `...Mesh=` keys (particle `NozzleMesh`/`EmitterMesh`, cloth
+    /// `ControlMesh`): shapes the game samples or simulates rather than draws.
+    pub helpers: HashSet<String>,
+}
+
+impl EntityMeshes {
+    /// Reads every entity's own text once (a few seconds).
+    pub fn scan(bin: &PackagesBin, texts: &mut TextReader) -> Result<Self> {
+        let mut paths: Vec<&str> = bin.paths().collect();
+        paths.sort_unstable();
+        let mut own: HashMap<&str, (Option<String>, Option<Vec<String>>)> = HashMap::new();
+        let mut helpers = HashSet::new();
+        let mut materials = BTreeMap::new();
+        for &p in &paths {
+            let Some(t) = texts.text(p)? else { continue };
+            // A few meshes keep their Materials= list in their own Packages.bin entry only
+            if p.ends_with(".fbx") {
+                if let Some((_, v)) = parse_properties(&t).into_iter().find(|(k, _)| k == "Materials") {
+                    materials.insert(p.to_string(), path_list(folder(p), &v));
+                }
+                continue;
+            }
+            if !t.contains("Mesh=") && !t.contains("Material=") {
+                continue;
+            }
+            let f = folder(p);
+            let (mut mesh, mut mats) = (None, None);
+            for (k, v) in parse_properties(&t) {
+                let v = v.trim_matches('"');
+                match k.as_str() {
+                    "Mesh" if v.ends_with(".fbx") => mesh = Some(resolve_path(f, v)),
+                    "OverrideMaterial" => mats = Some(path_list(f, v)),
+                    "Material" if mats.is_none() && !v.is_empty() && !v.contains('{') => {
+                        mats = Some(vec![resolve_path(f, v)]);
+                    }
+                    _ => {}
+                }
+            }
+            // Particle and cloth shapes sit at any depth (inside emitter blocks)
+            for (k, v) in t.lines().filter_map(|l| l.split_once('=')) {
+                let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+                if k != "Mesh" && k.ends_with("Mesh") && v.ends_with(".fbx") {
+                    helpers.insert(resolve_path(f, v));
+                }
+            }
+            if mesh.is_some() || mats.is_some() {
+                own.insert(p, (mesh, mats));
+            }
+        }
+        // Entities naming the mesh themselves first, then those inheriting it
+        for inherited in [false, true] {
+            for &p in &paths {
+                let (chain, _) = bin.lineage(p);
+                let mut found = chain.iter().filter_map(|c| own.get(c.as_str()).map(|o| (c == p, o)));
+                let Some((own_mesh, mesh)) = found.clone().find_map(|(me, o)| o.0.as_ref().map(|m| (me, m))) else {
+                    continue;
+                };
+                if own_mesh == inherited {
+                    continue;
+                }
+                if let Some(list) = found.find_map(|(_, o)| o.1.as_ref()).filter(|l| l.iter().any(|m| !m.is_empty())) {
+                    // A list naming a material the file lacks gives way to a later complete one
+                    let complete = |l: &[String]| l.iter().all(|m| m.is_empty() || bin.contains(m));
+                    let slot = materials.entry(mesh.clone()).or_insert_with(|| list.clone());
+                    if !complete(slot) && complete(list) {
+                        slot.clone_from(list);
+                    }
+                }
+            }
+        }
+        helpers.retain(|m| !materials.contains_key(m));
+        Ok(Self { materials, helpers })
     }
 }
 
@@ -273,6 +366,26 @@ fn gradient_tint(m: &Material, height: Option<String>) -> Option<GradientTint> {
     })
 }
 
+/// CharacterPBRDetailDeferred LAYERS=X3/X4: a per-mesh pack map (R specular or metal, G grey albedo,
+/// B roughness, alpha the four tint masks in quadrants) detailed by tileable normal maps whose alpha is
+/// a micro cavity, blended by TX:DetailMask (DETAIL_MASK_RGBA) or else by the tint quadrants. Order of
+/// every `[_; 4]`: red, green, blue, alpha; the first is faded out where the mask's red is clear.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PbrDetail {
+    pub macro_pack: String,
+    pub detail_mask: Option<String>,
+    /// DIFFUSE_MAP: TX:DiffuseMap replaces the pack map's grey albedo.
+    pub diffuse: Option<String>,
+    pub normal: [Option<String>; 4],
+    /// PS:UvScaleRedGreen / UvScaleBlueAlpha.
+    pub uv_scale: [[f32; 2]; 4],
+    pub normal_strength: [f32; 4],
+    /// PS:MicroCavityAoStrength, MicroCavityRoughnessMultiplier, MicroCavitySpecularMultiplier.
+    pub cavity: [[f32; 4]; 3],
+    /// SPECULARMAP_IS_METALMAP: the pack map's red is metalness rather than specular.
+    pub metal: bool,
+}
+
 /// CharacterFillDeferred LAYERS=X4: four tileable materials (black, red, green, blue) blended by the
 /// tint or material mask, weathered by the per-mesh details map (R scratch, G grime, A macro roughness).
 /// Order of every `[_; 4]`: black, red, green, blue; `[_; 5]` adds the untintable values last.
@@ -305,6 +418,8 @@ pub struct CharX4 {
     pub clamp_tint: f32,
     /// MACRO_ROUGHNESS: the details map's alpha is a roughness floor.
     pub macro_roughness: bool,
+    /// `PS:CurvatureStrength` (0 with `VERTEX_AO`): occlusion is lerp(1, details blue, this).
+    pub curvature: f32,
 }
 
 /// Where the four tint mask layers are stored.
@@ -360,14 +475,54 @@ pub struct Plan {
     pub unsupported: Vec<String>,
     /// `PS:HairTintColor`: hair/fur cards, white strands on black; luminance is coverage, colour is this tint.
     pub hair_tint: Option<[f32; 3]>,
+    /// `DETAILING=HAIR_DETAILS` (HairFillDeferred 180C8001): `PS:HairDetailsParams`, the strengths of
+    /// the diffuse map's depth (R), AO (G), roots (B) and opacity (A) channels.
+    pub hair_details: Option<[f32; 4]>,
+    /// `DETAILING=EYE_TINT` (EyeFillDeferred 18361): see [`EyeTint`].
+    pub eye_tint: Option<EyeTint>,
     /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
     /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
     pub vertex_tints: Option<VertexTints>,
     /// LAYERS=X3 blending, baked over the second UV set when the mesh has one; `albedo` and
     /// `normal` then hold the red layer alone, for previews without geometry.
     pub layers: Option<Layers>,
+    /// ArchitecturalFillDeferred vertex tint stacks, baked over UV1 (see [`crate::envbake`]).
+    pub arch: Option<crate::envbake::Arch>,
+    /// PBRFillDeferred two-layer pack-map blends, baked over UV1.
+    pub blend: Option<crate::envbake::Blend>,
+    /// RockFillDeferred detail/extra-layer blends, baked over UV1.
+    pub rock: Option<crate::envbake::Rock>,
     /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
     pub char_x4: Option<CharX4>,
+    /// CharacterPBRDetailDeferred X3/X4 detailing; `tint` then holds the pack map's alpha quadrants.
+    pub pbr_detail: Option<PbrDetail>,
+    /// CharacterFillDeferred emission (its red channel always, Lo/Hi always; see [`CharEmission`]).
+    pub char_emission: Option<CharEmission>,
+    /// AlphaTest=1 over a DiffuseMap albedo, or hair: base colour alpha below this is cut.
+    pub alpha_cutoff: Option<f32>,
+    /// VERTEX_AO: occlusion is the mesh's vertex AO byte (see [`crate::pbr::apply_vertex_ao`]).
+    pub vertex_ao: bool,
+}
+
+/// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
+/// `PS:TintColor0` (outer) and `PS:TintColor1` (inner, picked by the diffuse map's green); the
+/// albedo loses what `PS:SpecularColor` reflects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeTint {
+    pub outer: [f32; 3],
+    pub inner: [f32; 3],
+    pub iris_radius: f32,
+    pub specular: [f32; 3],
+}
+
+/// How CharacterFillDeferred colours its emissive map (pixel shader permutations 3624F, 362CF).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharEmission {
+    /// `PS:EmissiveTintColorLo.w`: how far the colour follows the map value from Hi towards Lo.
+    pub lo_w: f32,
+    /// `EMISSIVE_MASK`: (`PS:EmissivePan.z`, `PS:EmissiveMaskBlend`); the green channel, tiled by the
+    /// first and panned over time, masks the emission. The bake takes the frame at time 0.
+    pub mask: Option<(f32, f32)>,
 }
 
 impl Plan {
@@ -383,7 +538,10 @@ impl Plan {
         // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
         let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP"))
             .then(|| tex("PackMap"))
-            .flatten();
+            .flatten()
+            // ParallaxWindowDeferred (permutation 133): TX:GlassPackMap is a pack map with the
+            // tint quadrants in alpha; the room and curtain layers behind it depend on the view
+            .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassPackMap")).flatten());
         let roughness_const = m.float("PS:Roughness").unwrap_or(0.5);
         // Pack map channels, worked out from the content: R = metal mask (specular level
         // when SPECULARMAP_IS_METALMAP=0), G = grey albedo (0.99 correlation with the
@@ -422,7 +580,22 @@ impl Plan {
             || m.flag("NORMAL_MAP")
             || (char_layers && m.get("NORMALS").is_none()))
         .then(|| tex("NormalMap"))
-        .flatten();
+        .flatten()
+        .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
+        // Liquids have no colour map: a refracting surface over scrolling normal maps. Their first
+        // normal map and reflection roughness stand in; shortcut: RefractionTintColor stands for
+        // the refraction, an opaque approximation of a transparent surface
+        let liquid = m.get("Shader2").is_some_and(|s| {
+            ["/WaterDeferred.hlsl", "/OceanDeferred.hlsl", "/DeimosGooDeferred.hlsl", "/VenusCoolantDeferred.hlsl"]
+                .iter()
+                .any(|f| s.ends_with(f))
+        });
+        let roughness = if liquid {
+            normal = normal.or_else(|| tex("NormalMap0"));
+            Source::Constant(m.float("PS:ReflectionRoughness").unwrap_or(0.08))
+        } else {
+            roughness
+        };
         const LAYER: [&str; 3] = ["Red", "Green", "Blue"];
         let layers = (!char_layers && m.get("LAYERS").is_some())
             .then(|| {
@@ -540,8 +713,10 @@ impl Plan {
             {
                 albedo = Source::Channel(t, 1);
             }
-            // Layered materials bake their blend over UV1; this texture only stands in without UV1
-            if albedo != Source::Constant(1.0) && layers.is_none() {
+            // HairFillDeferred's DiffuseMap is its only colour map, not a layer; layered materials
+            // bake their blend over UV1, so this texture only stands in without UV1
+            let hair = m.get("Shader2").is_some_and(|s| s.ends_with("/HairFillDeferred.hlsl"));
+            if albedo != Source::Constant(1.0) && !hair && layers.is_none() {
                 unsupported.push("environment layers (first layer only)".into());
             }
             normal = normal.or_else(|| {
@@ -552,7 +727,29 @@ impl Plan {
         }
         // Character X4 layering (newer frames): four tileable layers blended by TX:CharacterTintMask,
         // with the per-mesh detail map's blue channel as AO. Approximate as AO-shaded grey tinted per layer.
-        let x4_mask = (char_layers)
+        let pbr_detail = (char_layers
+            && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterPBRDetailDeferred.hlsl")))
+        .then(|| tex("MacroPackMap"))
+        .flatten()
+        .map(|macro_pack| {
+            const L: [&str; 4] = ["Red", "Green", "Blue", "Alpha"];
+            let c = |k: &str| m.color(&format!("PS:{k}")).unwrap_or([1.0; 4]);
+            let (rg, ba) = (c("UvScaleRedGreen"), c("UvScaleBlueAlpha"));
+            PbrDetail {
+                macro_pack,
+                detail_mask: (m.get("DETAIL_MASK").is_some_and(|v| v != "NONE"))
+                    .then(|| tex("DetailMask"))
+                    .flatten(),
+                diffuse: m.flag("DIFFUSE_MAP").then(|| tex("DiffuseMap")).flatten(),
+                normal: L.map(|l| tex(&format!("{l}NormalMap"))),
+                uv_scale: [[rg[0], rg[1]], [rg[2], rg[3]], [ba[0], ba[1]], [ba[2], ba[3]]],
+                normal_strength: c("LayerNormalStrength"),
+                cavity: ["AoStrength", "RoughnessMultiplier", "SpecularMultiplier"]
+                    .map(|k| c(&format!("MicroCavity{k}"))),
+                metal: m.flag("SPECULARMAP_IS_METALMAP"),
+            }
+        });
+        let x4_mask = (char_layers && pbr_detail.is_none())
             .then(|| {
                 tex("CharacterTintMask")
                     .or_else(|| tex("DetailMask"))
@@ -563,6 +760,9 @@ impl Plan {
             && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterFillDeferred.hlsl")))
         .then(|| char_x4(m, &tex))
         .filter(|x| x.pack.iter().any(Option::is_some));
+        if pbr_detail.is_some() {
+            normal = normal.or_else(|| tex("NormalMap"));
+        }
         if albedo == Source::Constant(1.0) && x4_mask.is_some() && char_x4.is_none() {
             if let Some(d) = tex("DetailsAoMap").or_else(|| tex("MacroPackMap")) {
                 albedo = Source::Channel(d, 2);
@@ -614,9 +814,15 @@ impl Plan {
             _ if char_layers && tex("MacroPackMap").is_some() => {
                 tint_from(tex("MacroPackMap"), MaskLayout::PackAlphaQuadrants)
             }
-            Some("TINT_MASK") => tint_from(tex("TintMask"), MaskLayout::Channels),
-            Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND") => {
+            // HairFillDeferred TINT_MASK_LIGHTMAP blends BaseTintColor to TintColor0-3 by the
+            // TintMask's RGBA like TINT_MASK (permutation 180C8001)
+            Some("TINT_MASK" | "TINT_MASK_LIGHTMAP") => tint_from(tex("TintMask"), MaskLayout::Channels),
+            Some("HAIR_DETAILS" | "EYE_TINT") => None,
+            Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND" | "TINT_MASK_PACKMAP") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
+                if m.get("DETAILING") == Some("TINT_MASK_PACKMAP") {
+                    unsupported.push("parallax window room and curtains (view-dependent)".into());
+                }
                 if m.get("DETAILING") == Some("TINT_MASK_PACK_MAP_BLEND") {
                     unsupported.push("DETAILING=TINT_MASK_PACK_MAP_BLEND (blend part)".into());
                 }
@@ -644,27 +850,74 @@ impl Plan {
             }
             _ => None,
         };
+        // CharacterFillDeferred has no EMISSIVE_COMPRESSION or EMISSIVE_FX keys: it always reads
+        // the red channel and colours it from Lo to Hi
+        // (CharacterPBRDetailDeferred colours it the same way: permutation 295E1B)
+        let char_fill = m.get("Shader2").is_some_and(|s| {
+            s.ends_with("/CharacterFillDeferred.hlsl") || s.ends_with("/CharacterPBRDetailDeferred.hlsl")
+        });
+        let multi_tint_emission = char_fill || m.get("EMISSIVE_FX") == Some("EMISSIVE_MULTI_TINT");
         let emissive = (m.flag("EMISSIVE_MAP") || m.flag("Emissive"))
             .then(|| tex("EmissiveMap"))
             .flatten()
             .map(|t| {
-                let single = m.get("EMISSIVE_COMPRESSION") == Some("EC_COMPONENT");
+                let single = char_fill || m.get("EMISSIVE_COMPRESSION") == Some("EC_COMPONENT");
                 let color = m
                     .color("PS:EmissiveTintColorHi")
-                    .filter(|_| m.get("EMISSIVE_FX") == Some("EMISSIVE_MULTI_TINT"))
+                    .filter(|_| multi_tint_emission)
                     .or_else(|| m.color("PS:EmissiveTintColor"))
                     .unwrap_or([1.0; 4]);
                 (t, single, [color[0], color[1], color[2]])
             });
+        let arch = crate::envbake::Arch::from_material(m);
+        if arch.is_some() {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
+        let blend = crate::envbake::Blend::from_material(m);
+        if blend.is_some() {
+            unsupported.retain(|u| !u.ends_with("(blend part)"));
+        }
+        let rock = crate::envbake::Rock::from_material(m);
+        if rock.is_some() {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
+        let hair = m.color("PS:HairTintColor").is_some() || m.get("DETAILING") == Some("HAIR_DETAILS");
+        let diffuse_albedo = tex("DiffuseMap").is_some_and(|d| albedo == Source::Rgb(d))
+            || pbr_detail.as_ref().is_some_and(|d| d.diffuse.is_some());
+        // shortcut: hair clips dithered (A·HairDetailsParams.w against noise); AlphaTestValue stands in
+        let alpha_cutoff = (hair || m.flag("AlphaTest") && diffuse_albedo)
+            .then(|| m.float("AlphaTestValue").unwrap_or(0.5));
         Plan {
+            arch,
+            blend,
+            rock,
+            alpha_cutoff,
+            vertex_ao: m.flag("VERTEX_AO"),
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
+            hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
+                .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
+            eye_tint: (m.get("DETAILING") == Some("EYE_TINT")).then(|| {
+                let c = |k: &str, d: [f32; 4]| {
+                    let c = m.color(k).unwrap_or(d);
+                    [c[0], c[1], c[2]]
+                };
+                EyeTint {
+                    outer: c("PS:TintColor0", [0.5; 4]),
+                    inner: c("PS:TintColor1", [0.5; 4]),
+                    iris_radius: m.float("PS:IrisRadius").unwrap_or(0.17),
+                    specular: c("PS:SpecularColor", [0.0; 4]),
+                }
+            }),
             vertex_tints,
             layers,
             char_x4,
+            pbr_detail,
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
-            diffuse_color: m
-                .color("PS:DiffuseColor")
+            diffuse_color: liquid
+                .then(|| m.color("PS:RefractionTintColor"))
+                .flatten()
+                .or_else(|| m.color("PS:DiffuseColor"))
                 .unwrap_or([0.75, 0.75, 0.75, 1.0]),
             tint,
             roughness,
@@ -672,7 +925,14 @@ impl Plan {
             specular_workflow,
             normal,
             emissive,
-            multi_tint_emission: m.get("EMISSIVE_FX") == Some("EMISSIVE_MULTI_TINT"),
+            multi_tint_emission,
+            char_emission: char_fill.then(|| CharEmission {
+                lo_w: m.color("PS:EmissiveTintColorLo").map_or(0.0, |c| c[3]),
+                mask: m.flag("EMISSIVE_MASK").then(|| {
+                    let pan = m.color("PS:EmissivePan").map_or(1.0, |c| c[2]);
+                    (pan, m.float("PS:EmissiveMaskBlend").unwrap_or(1.0))
+                }),
+            }),
             emissive_lo: m
                 .color("PS:EmissiveTintColorLo")
                 .map_or([1.0; 3], |c| [c[0], c[1], c[2]]),
@@ -728,6 +988,8 @@ fn char_x4(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> CharX4 {
         grime_specular_addition: f("GrimeSpecularAdditionStrength", 0.2),
         clamp_tint: f("ClampTintColor", 1.0),
         macro_roughness: m.flag("MACRO_ROUGHNESS"),
+        // VERTEX_AO takes occlusion from the vertex colour alpha instead (permutation 3346C3)
+        curvature: if m.flag("VERTEX_AO") { 0.0 } else { f("CurvatureStrength", 0.0) },
     }
 }
 
@@ -796,6 +1058,22 @@ mod tests {
         assert_eq!(folder("/A/B/c.png"), "/A/B/");
         assert_eq!(resolve_path("/A/", "c.png"), "/A/c.png");
         assert_eq!(resolve_path("/A/", "/X/c.png"), "/X/c.png");
+    }
+
+    #[test]
+    fn entity_meshes_take_the_nearest_override() {
+        let raw = build(&[
+            ("/Fx/", "BaseDeco", "", Some("Mesh=Frag.fbx\nOverrideMaterial={FragMat,\"\"}\n")),
+            ("/Fx/", "SmallDeco", "/Fx/BaseDeco", Some("MeshScale=0.5\n")),
+            ("/Fx/", "Other", "/Fx/BaseDeco", Some("Mesh=/Fx/Small.fbx\n")),
+            ("/Fx/", "Smoke", "", Some("Material=/Fx/SmokeMat\nNozzleMesh=/Fx/Sphere.fbx\n")),
+        ]);
+        let bin = PackagesBin::parse(&raw).unwrap();
+        let e = EntityMeshes::scan(&bin, &mut bin.texts().unwrap()).unwrap();
+        assert_eq!(e.materials["/Fx/Frag.fbx"], ["/Fx/FragMat", ""]);
+        // Other names its own mesh and inherits BaseDeco's list
+        assert_eq!(e.materials["/Fx/Small.fbx"], ["/Fx/FragMat", ""]);
+        assert!(e.helpers.contains("/Fx/Sphere.fbx") && e.materials.len() == 2);
     }
 
     #[test]

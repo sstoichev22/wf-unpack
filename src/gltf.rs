@@ -19,6 +19,8 @@ pub enum Slot {
     MetallicRoughness,
     Normal,
     Emissive,
+    /// glTF occlusion (red channel), usually the metallic-roughness image itself.
+    Occlusion,
 }
 
 #[derive(Clone, Debug)]
@@ -33,11 +35,16 @@ pub struct Material {
     /// `KHR_materials_emissive_strength`, written when it is not 1.
     pub emissive_strength: f32,
     /// alphaMode MASK (cutoff 0.5, double-sided), for hair and fur cards.
-    pub alpha_mask: bool,
+    /// alphaMode MASK with this alphaCutoff (double-sided, like the game's alpha-tested cards).
+    pub alpha_cutoff: Option<f32>,
     /// Tint-stack materials: the per-vertex tints, written as COLOR_0.
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
     pub layered: bool,
+    /// With `layered`: the emissive map is baked over UV1 too.
+    pub uv1_emissive: bool,
+    /// The game material's path, written as the material's `extras.path` when known.
+    pub path: Option<String>,
 }
 
 impl Material {
@@ -50,12 +57,18 @@ impl Material {
             roughness_factor: 0.6,
             emissive_factor: [1.0; 3],
             emissive_strength: 1.0,
-            alpha_mask: false,
+            alpha_cutoff: None,
             vertex_tints: None,
             layered: false,
+            uv1_emissive: false,
+            path: None,
         }
     }
 }
+
+/// `model --vertex-colors`: write the mesh's raw vertex colours as COLOR_0 (RGBA) when no tint stack
+/// claims it. Effect materials (CombinerFX) read them as masks: red/green multipliers, alpha edge fades.
+pub static RAW_VERTEX_COLORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// COLOR_0 for scenes using VERTEX_TINT_STACK materials: each vertex of such a primitive gets its
 /// stack layer's tint (see [`crate::model::Vertex::color`]; the last layer for anything above); white elsewhere.
@@ -167,6 +180,11 @@ pub fn write_animated(
         let view = push_view(&mut bin, &floats(&mut colors.iter().flatten().copied()), VERTICES);
         accessors.push(json!({"bufferView": view, "componentType": 5126, "count": n, "type": "VEC3"}));
         attributes["COLOR_0"] = json!(accessors.len() - 1);
+    } else if RAW_VERTEX_COLORS.load(std::sync::atomic::Ordering::Relaxed) && scene.colors.len() == n && n > 0 {
+        let bytes: Vec<u8> = scene.colors.iter().flatten().copied().collect();
+        let view = push_view(&mut bin, &bytes, VERTICES);
+        accessors.push(json!({"bufferView": view, "componentType": 5121, "normalized": true, "count": n, "type": "VEC4"}));
+        attributes["COLOR_0"] = json!(accessors.len() - 1);
     }
     if scene.skin.is_some() {
         let joints: Vec<u8> = scene
@@ -218,20 +236,24 @@ pub fn write_animated(
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
-        if m.alpha_mask {
+        if let Some(p) = &m.path {
+            mat["extras"] = json!({"path": p});
+        }
+        if let Some(c) = m.alpha_cutoff {
             mat["alphaMode"] = json!("MASK");
-            mat["alphaCutoff"] = json!(0.5);
+            mat["alphaCutoff"] = json!(c);
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
             let mut tex = json!({"index": image_index(file)});
-            if m.layered && !matches!(slot, Slot::Emissive) {
+            if m.layered && (m.uv1_emissive || !matches!(slot, Slot::Emissive)) {
                 tex["texCoord"] = json!(1);
             }
             match slot {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
                 Slot::MetallicRoughness => pbr["metallicRoughnessTexture"] = tex,
                 Slot::Normal => mat["normalTexture"] = tex,
+                Slot::Occlusion => mat["occlusionTexture"] = tex,
                 Slot::Emissive => {
                     mat["emissiveTexture"] = tex;
                     mat["emissiveFactor"] = json!(m.emissive_factor);
@@ -464,20 +486,24 @@ impl LevelWriter {
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
-        if m.alpha_mask {
+        if let Some(p) = &m.path {
+            mat["extras"] = json!({"path": p});
+        }
+        if let Some(c) = m.alpha_cutoff {
             mat["alphaMode"] = json!("MASK");
-            mat["alphaCutoff"] = json!(0.5);
+            mat["alphaCutoff"] = json!(c);
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
             let mut tex = json!({"index": self.image_index(file)});
-            if m.layered && !matches!(slot, Slot::Emissive) {
+            if m.layered && (m.uv1_emissive || !matches!(slot, Slot::Emissive)) {
                 tex["texCoord"] = json!(1);
             }
             match slot {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
                 Slot::MetallicRoughness => pbr["metallicRoughnessTexture"] = tex,
                 Slot::Normal => mat["normalTexture"] = tex,
+                Slot::Occlusion => mat["occlusionTexture"] = tex,
                 Slot::Emissive => {
                     mat["emissiveTexture"] = tex;
                     mat["emissiveFactor"] = json!(m.emissive_factor);
