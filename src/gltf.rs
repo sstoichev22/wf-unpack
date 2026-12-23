@@ -40,6 +40,8 @@ pub struct Material {
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
     pub layered: bool,
+    /// The game material's path, written as the material's `extras.path` when known.
+    pub path: Option<String>,
 }
 
 impl Material {
@@ -55,9 +57,14 @@ impl Material {
             alpha_mask: false,
             vertex_tints: None,
             layered: false,
+            path: None,
         }
     }
 }
+
+/// `model --vertex-colors`: write the mesh's raw vertex colours as COLOR_0 (RGBA) when no tint stack
+/// claims it. Effect materials (CombinerFX) read them as masks: red/green multipliers, alpha edge fades.
+pub static RAW_VERTEX_COLORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// COLOR_0 for scenes using VERTEX_TINT_STACK materials: each vertex of such a primitive gets its
 /// stack layer's tint (see [`crate::model::Vertex::color`]; the last layer for anything above); white elsewhere.
@@ -169,6 +176,11 @@ pub fn write_animated(
         let view = push_view(&mut bin, &floats(&mut colors.iter().flatten().copied()), VERTICES);
         accessors.push(json!({"bufferView": view, "componentType": 5126, "count": n, "type": "VEC3"}));
         attributes["COLOR_0"] = json!(accessors.len() - 1);
+    } else if RAW_VERTEX_COLORS.load(std::sync::atomic::Ordering::Relaxed) && scene.colors.len() == n && n > 0 {
+        let bytes: Vec<u8> = scene.colors.iter().flatten().copied().collect();
+        let view = push_view(&mut bin, &bytes, VERTICES);
+        accessors.push(json!({"bufferView": view, "componentType": 5121, "normalized": true, "count": n, "type": "VEC4"}));
+        attributes["COLOR_0"] = json!(accessors.len() - 1);
     }
     if scene.skin.is_some() {
         let joints: Vec<u8> = scene
@@ -220,6 +232,9 @@ pub fn write_animated(
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
+        if let Some(p) = &m.path {
+            mat["extras"] = json!({"path": p});
+        }
         if m.alpha_mask {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(0.5);
@@ -467,6 +482,9 @@ impl LevelWriter {
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
+        if let Some(p) = &m.path {
+            mat["extras"] = json!({"path": p});
+        }
         if m.alpha_mask {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(0.5);

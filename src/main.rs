@@ -112,6 +112,10 @@ enum Command {
         /// also write the meshes it attaches to bones (`AutoSimChildren`), such as armour plates
         #[arg(long)]
         entity: Option<String>,
+        /// Write the raw vertex colours (RGBA) as COLOR_0, e.g. for effect meshes whose materials
+        /// use them as masks
+        #[arg(long)]
+        vertex_colors: bool,
         #[arg(long, default_value = DEFAULT_GAME_DIR)]
         game: PathBuf,
     },
@@ -556,8 +560,11 @@ fn main() -> Result<()> {
             suit,
             materials,
             entity,
+            vertex_colors,
             game,
-        } => model_cmd(
+        } => {
+            gltf::RAW_VERTEX_COLORS.store(vertex_colors, std::sync::atomic::Ordering::Relaxed);
+            model_cmd(
             &expand_home(&game),
             &path,
             out.as_deref(),
@@ -567,7 +574,8 @@ fn main() -> Result<()> {
             suit.as_deref(),
             materials.as_deref(),
             entity.as_deref(),
-        ),
+        )
+        }
         Command::Palette { suit, game } => lighting_cmd::palette_cmd(&expand_home(&game), &suit),
         Command::Anim {
             target,
@@ -987,6 +995,7 @@ fn auto_materials(
             continue;
         }
         let mut mat = gltf::Material::named(short(name));
+        mat.path = Some(path.clone());
         let plan = match baker.plan(model_path, name).map(|mut p| {
             if let Some(o) = palette {
                 p.apply_palette(o);
