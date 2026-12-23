@@ -41,6 +41,8 @@ pub struct FxLayer {
     pub scale: [f32; 2],
     pub offset: [f32; 2],
     pub red_squared: bool,
+    /// WeaponEnergy samples its first map's green channel (`t0.yxzw`) as the value.
+    pub green: bool,
     pub alpha_bias: f32,
     pub scalar: f32,
 }
@@ -104,6 +106,7 @@ impl Fx {
                 scale,
                 offset,
                 red_squared: squash[k] >= 0.5,
+                green: false,
                 alpha_bias: 0.0,
                 scalar: f(scalar, 1.0),
             };
@@ -173,6 +176,7 @@ impl Fx {
                 scale: [scales[2 * k], scales[2 * k + 1]],
                 offset: [offsets[2 * k], offsets[2 * k + 1]],
                 red_squared: false,
+                green: false,
                 alpha_bias: bias[k],
                 scalar: f(scalar, 1.0),
             };
@@ -192,6 +196,7 @@ impl Fx {
                 scale,
                 offset,
                 red_squared: false,
+                green: false,
                 alpha_bias: 0.0,
                 scalar: 1.0,
             };
@@ -212,13 +217,49 @@ impl Fx {
                 lit: None,
             });
         }
+        if shader("/Lotus/Shaders/WeaponEnergy.hlsl") {
+            // Permutation 1 (MULTIPLY 40000001 multiplies instead): s = DiffuseMap(uv0 uvScales.xy
+            // + uvOffsets.xy).g Scalar1 + SecondaryMap(.zw).r Scalar2, faded by
+            // SmoothThresholdRange, then CombinerFX's CM_USING_TINT_COLOR gradient; alpha
+            // s saturate(UnlitAtten) TintColor.a AlphaAtten. Fresnel mask and ripples are view/time
+            // dependent and left out
+            let (scales, offsets) = (vec(m, "VS:uvScales", [1.0; 4]), vec(m, "VS:uvOffsets", [0.0; 4]));
+            let layer = |tex: &str, k: usize, scalar: &str| FxLayer {
+                texture: m.texture(tex),
+                scale: [scales[2 * k], scales[2 * k + 1]],
+                offset: [offsets[2 * k], offsets[2 * k + 1]],
+                red_squared: false,
+                green: k == 0,
+                alpha_bias: 0.0,
+                scalar: f(scalar, 1.0),
+            };
+            return Some(Fx {
+                layers: vec![layer("DiffuseMap", 0, "PS:Scalar1"), layer("SecondaryMap", 1, "PS:Scalar2")],
+                op: if m.get("COMBINER_OP") == Some("MULTIPLY") { FxOp::Multiply } else { FxOp::Add },
+                mapping: FxMapping::Tint {
+                    low: vec(m, "PS:LowColor", [0.0, 0.0, 0.0, 1.0]),
+                    high: vec(m, "PS:HighColor", [1.0; 4]),
+                    secondary: vec(m, "PS:SecondaryTintColor", [0.0; 4]),
+                    range: vec(m, "PS:TintSmoothRange", [0.2, 0.8]),
+                    thresholds: vec(m, "PS:SmoothThresholdRange", [-1.0, 0.0]),
+                },
+                second_tint: None,
+                detail: None,
+                tint,
+                unlit,
+                alpha_atten: f("PS:AlphaAtten", 1.0),
+                blend,
+                base: [0.0; 3],
+                lit: None,
+            });
+        }
         if shader("/EE/Shaders/Glass.hlsl") {
             // Permutation 100009: DiffuseMap(uv0 UvScale.xy).rgb TintColor + BaseColor, plus the
             // reflection (left to the renderer); alpha TintColor.a AlphaAtten DiffuseMap.a
             let s = vec(m, "PS:UvScale", [1.0; 2]);
             let b = vec(m, "PS:BaseColor", [0.0; 3]);
             return Some(Fx {
-                layers: vec![FxLayer { texture: m.texture("DiffuseMap"), scale: s, offset: [0.0; 2], red_squared: false, alpha_bias: 0.0, scalar: 1.0 }],
+                layers: vec![FxLayer { texture: m.texture("DiffuseMap"), scale: s, offset: [0.0; 2], red_squared: false, green: false, alpha_bias: 0.0, scalar: 1.0 }],
                 op: FxOp::Add,
                 mapping: FxMapping::Direct,
                 second_tint: None,
@@ -326,6 +367,9 @@ pub fn bake_fx(fx: &Fx, packages: &mut TexturePackages) -> Result<Option<FxBake>
                 if l.red_squared {
                     c = [c[0] * c[0]; 4];
                 }
+                if l.green {
+                    c[0] = c[1];
+                }
                 c[3] = (c[3] + l.alpha_bias).clamp(0.0, 1.0);
                 c.map(|k| k * l.scalar)
             };
@@ -397,5 +441,8 @@ mod tests {
         let (rgb, alpha) = tint_map(1.0, [0.5, 0.5, 0.5, 1.0], [0.0; 4], [1.0, 0.0, 0.0, 1.0], [0.0; 4], [0.2, 0.8]);
         assert_eq!((rgb, alpha), ([1.0, 0.0, 0.0], 1.0));
         assert_eq!(tint_map(0.0, [0.5; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.2, 0.8]).1, 0.0);
+        // WeaponEnergy: the first map's green channel is the value, the fade keeps s above its range
+        assert_eq!(threshold(0.5, [-1.0, 0.0]), 0.5);
+        assert_eq!(threshold(0.2, [0.3, 0.4]), 0.0);
     }
 }
