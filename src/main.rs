@@ -1024,6 +1024,7 @@ fn auto_materials(
         mat.emissive_factor = baked.emissive_factor;
         mat.emissive_strength = baked.emissive_strength;
         mat.alpha_mask = baked.alpha_mask;
+        mat.vertex_tints = plan.vertex_tints;
         done.insert(path, mat.clone());
         result.push(mat);
     }

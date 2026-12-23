@@ -1205,6 +1205,7 @@ mod tests {
             tangents: vec![[1.0, 0.0, 0.0, 1.0]; n],
             uv0: vec![[0.0; 2]; n],
             uv1: vec![[0.0; 2]; n],
+            stack: Vec::new(),
             joints: vec![[1, 0, 0, 0]; n],
             weights: vec![[1.0, 0.0, 0.0, 0.0]; n],
             primitives: vec![

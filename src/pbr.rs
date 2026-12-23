@@ -594,6 +594,7 @@ mod tests {
             emissive_atten: 8.0,
             unsupported: Vec::new(),
             hair_tint: None,
+            vertex_tints: None,
         };
         let b = bake(&plan, &mut packages).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -34,6 +34,8 @@ pub struct Material {
     pub emissive_strength: f32,
     /// alphaMode MASK (cutoff 0.5, double-sided), for hair and fur cards.
     pub alpha_mask: bool,
+    /// VERTEX_TINT_STACK: the linear colour multiplier of each stack layer, written as COLOR_0.
+    pub vertex_tints: Option<[[f32; 3]; 5]>,
 }
 
 impl Material {
@@ -47,8 +49,29 @@ impl Material {
             emissive_factor: [1.0; 3],
             emissive_strength: 1.0,
             alpha_mask: false,
+            vertex_tints: None,
         }
     }
+}
+
+/// COLOR_0 for scenes using VERTEX_TINT_STACK materials: each vertex of such a primitive gets its
+/// stack layer's tint (layer = round(10 * stack), the last layer for anything above); white elsewhere.
+/// glTF colours stop at 1, so a tint that brightens is clamped.
+fn vertex_colors(scene: &Scene, materials: &[Material]) -> Option<Vec<[f32; 3]>> {
+    let n = scene.positions.len();
+    if scene.stack.len() != n || !scene.primitives.iter().any(|p| materials.get(p.mesh).is_some_and(|m| m.vertex_tints.is_some())) {
+        return None;
+    }
+    let mut colors = vec![[1.0; 3]; n];
+    for p in &scene.primitives {
+        if let Some(tints) = materials.get(p.mesh).and_then(|m| m.vertex_tints) {
+            for &i in &p.indices {
+                let layer = ((scene.stack[i as usize] * 10.0).round() as usize).min(4);
+                colors[i as usize] = tints[layer].map(|c| c.clamp(0.0, 1.0));
+            }
+        }
+    }
+    Some(colors)
 }
 
 /// An animation to write: channels whose `node` is a bone index of the
@@ -132,6 +155,11 @@ pub fn write_animated(
     ];
     let mut attributes =
         json!({"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3, "TANGENT": 4});
+    if let Some(colors) = vertex_colors(scene, materials) {
+        let view = push_view(&mut bin, &floats(&mut colors.iter().flatten().copied()), VERTICES);
+        accessors.push(json!({"bufferView": view, "componentType": 5126, "count": n, "type": "VEC3"}));
+        attributes["COLOR_0"] = json!(accessors.len() - 1);
+    }
     if scene.skin.is_some() {
         let joints: Vec<u8> = scene
             .joints
@@ -666,6 +694,7 @@ mod tests {
             tangents: vec![[1.0, 0.0, 0.0, 1.0]; 3],
             uv0: vec![[0.0; 2]; 3],
             uv1: vec![[0.0; 2]; 3],
+            stack: vec![0.0, 0.1, 0.2],
             joints: vec![[0, 1, 2, 0]; 3],
             weights: vec![[0.5, 0.25, 0.25, 0.0]; 3],
             primitives: if with_triangle {

@@ -513,6 +513,9 @@ pub struct Vertex {
     /// Skinned models: joint (weighted bone) indices and their weights; zero otherwise.
     pub joints: [u16; 4],
     pub weights: [f32; 4],
+    /// `|position.w|` as snorm: a tint-stack layer (0, 0.1 ... 0.4) for VERTEX_TINT_STACK
+    /// materials, about 0.008 (255) elsewhere.
+    pub stack: f32,
 }
 
 /// Decodes a 24-bit octahedral unit vector (see the module docs).
@@ -546,6 +549,7 @@ pub fn decode_vertex(raw: &[u8], scale: [f32; 3]) -> Vertex {
         uv1: [half_at(20), half_at(22)],
         joints: [0; 4],
         weights: [0.0; 4],
+        stack: i16_at(6).abs() / 32767.0,
     }
 }
 
@@ -565,6 +569,7 @@ pub fn decode_float_vertex(raw: &[u8]) -> Vertex {
         uv1: [half_at(28), half_at(30)],
         joints: [0; 4],
         weights: [0.0; 4],
+        stack: 0.0,
     }
 }
 

@@ -219,6 +219,9 @@ pub struct Plan {
     pub unsupported: Vec<String>,
     /// `PS:HairTintColor`: hair/fur cards, white strands on black; luminance is coverage, colour is this tint.
     pub hair_tint: Option<[f32; 3]>,
+    /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
+    /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
+    pub vertex_tints: Option<[[f32; 3]; 5]>,
 }
 
 impl Plan {
@@ -364,6 +367,21 @@ impl Plan {
                 default_colors,
             })
         };
+        let vertex_tints = matches!(m.get("DETAILING"), Some("VERTEX_TINT_STACK" | "VERTEX_ALPHA_TINT_STACK")).then(|| {
+            let rgb = |k: &str, d: [f32; 4]| {
+                let c = m.color(&format!("VS:{k}")).or_else(|| m.color(&format!("PS:{k}"))).unwrap_or(d);
+                [c[0], c[1], c[2]]
+            };
+            let base = rgb("BaseTintColor", [0.5; 4]);
+            let tints: [[f32; 3]; 4] = std::array::from_fn(|i| rgb(&format!("TintColor{i}"), DEFAULT_TINTS[i]));
+            std::array::from_fn(|layer| {
+                let mut mask = [0u8; 4];
+                if layer > 0 {
+                    mask[layer - 1] = 255;
+                }
+                crate::pbr::layered_tint(mask, base, &tints)
+            })
+        });
         let tint = match m.get("DETAILING") {
             _ if x4_mask.is_some() => tint_from(x4_mask.clone(), MaskLayout::Channels),
             // X4 enemies (remastered Grineer, Corpus): grey diffuse, the four tint masks sit in
@@ -379,6 +397,7 @@ impl Plan {
                 }
                 tint
             }
+            Some("VERTEX_TINT_STACK" | "VERTEX_ALPHA_TINT_STACK") => None,
             Some(other) if other != "NONE" => {
                 unsupported.push(format!("DETAILING={other}"));
                 None
@@ -399,6 +418,7 @@ impl Plan {
             });
         Plan {
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
+            vertex_tints,
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: m
