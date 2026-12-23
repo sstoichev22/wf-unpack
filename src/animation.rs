@@ -628,13 +628,15 @@ pub fn decode_streamed(path: &str, header: &[u8], body: &[u8], stream: &[u8]) ->
             };
             // Uncompressed keys: rotation, translation, time, then half-float scale and a pad
             let raw: Option<Vec<RawKey>> = if sk.raw_keys > 0 {
+                let n = frames.checked_mul(nb).context("key count overflow")?;
                 ensure!(
-                    sk.raw_keys as usize == frames * nb,
+                    sk.raw_keys as usize == n,
                     "{} uncompressed keys for {frames} frames of {nb} bones",
                     sk.raw_keys
                 );
-                let mut keys = Vec::with_capacity(frames * nb);
-                for _ in 0..frames * nb {
+                ensure!(n <= (body.len() - r.pos()) / 40, "uncompressed keys do not fit in the body");
+                let mut keys = Vec::with_capacity(n);
+                for _ in 0..n {
                     let q = r.f32x4()?;
                     let t = [r.f32()?, r.f32()?, r.f32()?];
                     r.skip(4)?;
@@ -836,36 +838,54 @@ fn join_stream(resident: &[u8], stream: &[u8], stride: usize) -> Result<Vec<u8>>
 }
 
 fn insert_cuts(times: &mut Vec<f32>, tracks: &mut [BoneTrack], cuts: &[(usize, usize)]) {
+    // One forward pass per list: (frame, time, weight) of the key added before each cut frame
+    let cut: std::collections::HashSet<(usize, usize)> = cuts.iter().copied().collect();
     let mut frames: Vec<usize> = cuts.iter().map(|c| c.0).collect();
     frames.sort_unstable();
     frames.dedup();
-    for &f in frames.iter().rev() {
-        let (t0, t1) = (times[f - 1], times[f]);
-        let t = t1 - ((t1 - t0) * 0.01).min(1e-4);
-        let w = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 };
-        times.insert(f, t);
-        for (i, tr) in tracks.iter_mut().enumerate() {
-            let cut = cuts.contains(&(f, i));
-            let mix = |a: &[f32], b: &[f32]| -> Vec<f32> {
-                a.iter().zip(b).map(|(x, y)| if cut { *x } else { x + (y - x) * w }).collect()
-            };
-            if let Some(v) = tr.translation.as_mut() {
-                let m = mix(&v[f - 1], &v[f]);
-                v.insert(f, [m[0], m[1], m[2]]);
+    let extra: Vec<(usize, f32, f32)> = frames
+        .iter()
+        .map(|&f| {
+            let (t0, t1) = (times[f - 1], times[f]);
+            let t = t1 - ((t1 - t0) * 0.01).min(1e-4);
+            (f, t, if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 })
+        })
+        .collect();
+    fn spread<T: Copy>(v: &[T], extra: &[(usize, f32, f32)], mid: impl Fn(&(usize, f32, f32), T, T) -> T) -> Vec<T> {
+        let mut out = Vec::with_capacity(v.len() + extra.len());
+        let mut e = extra.iter().peekable();
+        for (f, &x) in v.iter().enumerate() {
+            if let Some(k) = e.next_if(|k| k.0 == f) {
+                out.push(mid(k, v[f - 1], x));
             }
-            if let Some(v) = tr.scale.as_mut() {
-                let m = mix(&v[f - 1], &v[f]);
-                v.insert(f, [m[0], m[1], m[2]]);
-            }
-            if let Some(v) = tr.rotation.as_mut() {
-                let (a, mut b) = (v[f - 1], v[f]);
+            out.push(x);
+        }
+        out
+    }
+    *times = spread(times, &extra, |k, _, _| k.1);
+    for (i, tr) in tracks.iter_mut().enumerate() {
+        let held = |k: &(usize, f32, f32)| cut.contains(&(k.0, i));
+        let lerp3 = |k: &(usize, f32, f32), a: [f32; 3], b: [f32; 3]| {
+            if held(k) { a } else { std::array::from_fn(|j| a[j] + (b[j] - a[j]) * k.2) }
+        };
+        if let Some(v) = tr.translation.as_mut() {
+            *v = spread(v, &extra, lerp3);
+        }
+        if let Some(v) = tr.scale.as_mut() {
+            *v = spread(v, &extra, lerp3);
+        }
+        if let Some(v) = tr.rotation.as_mut() {
+            *v = spread(v, &extra, |k, a, mut b| {
+                if held(k) {
+                    return a;
+                }
                 if a.iter().zip(&b).map(|(x, y)| x * y).sum::<f32>() < 0.0 {
                     b = b.map(|x| -x);
                 }
-                let m = mix(&a, &b);
+                let m: [f32; 4] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * k.2);
                 let n = m.iter().map(|x| x * x).sum::<f32>().sqrt().max(f32::EPSILON);
-                v.insert(f, [m[0] / n, m[1] / n, m[2] / n, m[3] / n]);
-            }
+                m.map(|x| x / n)
+            });
         }
     }
 }
