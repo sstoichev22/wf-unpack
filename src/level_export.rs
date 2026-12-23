@@ -178,6 +178,11 @@ impl Materials<'_> {
                 }
             }
         }
+        if let Some((img, strength)) = &b.emissive {
+            mat.images.retain(|(s, _)| *s != Slot::Emissive);
+            self.write(path, "emissive", img, &mut mat, Slot::Emissive, report);
+            (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], *strength);
+        }
         (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
         mat.layered = true;
         let i = self.add(w, same, &mat, report);

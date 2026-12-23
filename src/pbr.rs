@@ -148,6 +148,8 @@ pub struct LayerBake {
     pub normal: Option<Image>,
     /// The metallic-roughness image's red channel is occlusion (TerrainLite macro AO).
     pub occlusion: bool,
+    /// TerrainPBR layer emission and its `KHR_materials_emissive_strength`.
+    pub emissive: Option<(Image, f32)>,
 }
 
 /// TerrainLiteFillDeferred UV_TREATMEANT=TRI_PLANAR (PS perm 228009): the three world planes'
@@ -187,6 +189,19 @@ fn up_blend(up: f32, ub: [f32; 4], blue: f32) -> f32 {
 fn drop_shadow(c: [f32; 3], color: [f32; 3], strength: f32, w: f32) -> [f32; 3] {
     let s = (w * strength).clamp(0.0, 1.0);
     std::array::from_fn(|j| c[j] * (1.0 + (color[j] - 1.0) * s))
+}
+
+/// TerrainPBRFillDeferred's VERTEX_AO (VS perm 2: `mad o1.w, sat(VertexAoAlpha), ao - v2.w, v2.w`):
+/// the colour's green byte, lerped to the position.w AO byte by `alpha`. The pixel shader multiplies
+/// the albedo by it (`mul o0.xyz, albedo, v1.w`, perms A03400003 vs A03400001).
+pub fn terrain_vertex_ao(color: [u8; 4], alpha: f32) -> f32 {
+    let g = f32::from(color[1]) / 255.0;
+    g + alpha.clamp(0.0, 1.0) * (lite_vertex_ao(color[3]) - g)
+}
+
+/// TerrainPBR layer emission weight: sat(lerp(w, 1 - w, sat(invert)) + coverage).
+fn terrain_emissive(w: f32, coverage: f32, invert: f32) -> f32 {
+    (w + invert.clamp(0.0, 1.0) * (1.0 - 2.0 * w) + coverage).clamp(0.0, 1.0)
 }
 
 /// TerrainLiteFillDeferred's vertex AO from the low byte of `|position.w|` (see [`LayerVertex::color`]).
@@ -426,6 +441,7 @@ pub fn bake_layers(
     let mut mr = vec![[0.0f32; 3]; n];
     let mut nrm = vec![[0.0f32; 2]; n];
     let mut covered = vec![false; n];
+    let mut emis = vec![[0.0f32; 3]; n];
     let has_normal = maps.iter().any(|m| m[2].is_some()) || black.as_ref().is_some_and(|b| b.1.is_some()) || macro_map.is_some();
     for t in triangles {
         let p = t.map(|v| [v.uv1[0] * size as f32, v.uv1[1] * size as f32]);
@@ -449,6 +465,7 @@ pub fn bake_layers(
                 let weights = [lerp(&|v| f32::from(v.color[0]) / 255.0), lerp(&|v| f32::from(v.color[1]) / 255.0), lerp(&|v| f32::from(v.color[2]) / 255.0)];
                 let (mut c, mut m, mut nn) = ([0.5f32; 3], [0.0f32, l.default_roughness], [0.0f32; 2]);
                 let mut ao = 1.0f32;
+                let mut e = [0.0f32; 3];
                 if let Some((d, n, s)) = &black {
                     let (u, v) = (uv[0] * s[0], uv[1] * s[1]);
                     c = sample_wrap(d, u, v).map(srgb_u8_to_linear)[..3].try_into().unwrap();
@@ -562,6 +579,12 @@ pub fn bake_layers(
                     if w <= 0.0 {
                         continue;
                     }
+                    // EMISSIVE_MAP_GREEN/BLUE (perms A034002EB, 102000079): height-map alpha x tint x
+                    // weight x atten, added after the vertex AO (`mad o2.xyz, lit, v1.w, emissive`)
+                    if let (Some((tc, at, cov, inv)), Some(hm)) = (l.emissive[k], height.as_ref()) {
+                        let s = f32::from(sample_wrap(hm, u, v)[3]) / 255.0 * terrain_emissive(w, cov, inv) * at;
+                        e = std::array::from_fn(|j| e[j] + tc[j] * s);
+                    }
                     let pk = pack.as_ref().map(|i| sample_wrap(i, u, v));
                     let col = match (diffuse, pk) {
                         (Some(i), _) => {
@@ -620,8 +643,12 @@ pub fn bake_layers(
                     c = [0, 1, 2].map(|j| c[j] * (1.0 + strength * (2.0 * gt[j] - 1.0)).max(0.0));
                     m[1] = (m[1] * gt[3]).clamp(0.0, 1.0);
                 }
+                if let Some(a) = l.vertex_ao_alpha {
+                    let v = lerp(&|v| terrain_vertex_ao(v.color, a));
+                    c = c.map(|x| x * v);
+                }
                 let i = y as usize * size as usize + x as usize;
-                (base[i], mr[i], nrm[i], covered[i]) = (c, [m[0], m[1], ao], nn, true);
+                (base[i], mr[i], nrm[i], covered[i], emis[i]) = (c, [m[0], m[1], ao], nn, true, e);
             }
         }
     }
@@ -636,7 +663,7 @@ pub fn bake_layers(
                 }
                 let near = [(x > 0).then(|| i - 1), (x + 1 < size as usize).then(|| i + 1), (y > 0).then(|| i - size as usize), (y + 1 < size as usize).then(|| i + size as usize)];
                 if let Some(j) = near.into_iter().flatten().find(|&j| was[j]) {
-                    (base[i], mr[i], nrm[i], covered[i]) = (base[j], mr[j], nrm[j], true);
+                    (base[i], mr[i], nrm[i], covered[i], emis[i]) = (base[j], mr[j], nrm[j], true, emis[j]);
                 }
             }
         }
@@ -655,6 +682,16 @@ pub fn bake_layers(
         metallic_roughness: out.1,
         normal: has_normal.then_some(out.2),
         occlusion: macro_map.as_ref().is_some_and(|(mn, _)| mn.strength[3] != 0.0) || (l.lite && plan.vertex_ao),
+        // Layers that never glow here (height alpha 0 under every texel) write no image
+        emissive: emis.iter().flatten().any(|&v| v > 0.0).then(|| {
+            let peak = emis.iter().flatten().fold(1.0f32, |a, &b| a.max(b));
+            let mut img = Image::new(size, size);
+            for (i, e) in emis.iter().enumerate() {
+                let e = e.map(|v| to_u8(linear_to_srgb((v / peak).clamp(0.0, 1.0))));
+                img.put((i % size as usize) as u32, (i / size as usize) as u32, [e[0], e[1], e[2], 255]);
+            }
+            (img, peak)
+        }),
     }))
 }
 
@@ -1970,6 +2007,16 @@ mod tests {
         // Weight 0.5 at strength 1 darkens halfway to the colour
         let c = drop_shadow([1.0; 3], [0.5, 0.0, 1.0], 1.0, 0.5);
         assert_eq!(c, [0.75, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn terrain_vertex_ao_and_emissive_follow_the_shader() {
+        // Alpha 0: the green byte; alpha 1: the position.w AO byte
+        assert_eq!(terrain_vertex_ao([0, 255, 0, 0x01], 0.0), 1.0);
+        assert_eq!(terrain_vertex_ao([0, 255, 0, 0x01], 1.0), 0.0);
+        assert_eq!(terrain_emissive(0.25, 0.0, 0.0), 0.25);
+        assert_eq!(terrain_emissive(0.25, 0.0, 1.0), 0.75);
+        assert_eq!(terrain_emissive(0.25, 1.0, 0.0), 1.0);
     }
 
     #[test]

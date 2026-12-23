@@ -317,7 +317,14 @@ pub struct Layers {
     /// TerrainPBRFillDeferred DROP_SHADOW_UNDER_GREEN / _BLUE (index 1 / 2): colour and strength
     /// that darken the blend beneath that layer by its weight.
     pub drop_shadow: [Option<([f32; 3], f32)>; 3],
+    /// TerrainPBR VERTEX_AO: `VS:VertexAoAlpha` (see [`crate::pbr::terrain_vertex_ao`]).
+    pub vertex_ao_alpha: Option<f32>,
+    /// TerrainPBR EMISSIVE_MAP_GREEN/BLUE per layer.
+    pub emissive: [Option<LayerEmissive>; 3],
 }
+
+/// TerrainPBR layer emission: `PS:Em*TintColor`, `*Atten`, `*Coverage`, `*Invert`.
+pub type LayerEmissive = ([f32; 3], f32, f32, f32);
 
 /// TerrainLiteFillDeferred's macro normal map.
 #[derive(Debug, Clone, PartialEq)]
@@ -817,6 +824,19 @@ impl Plan {
                             ds("DROP_SHADOW_UNDER_GREEN", "PS:DropShadowGreenColor", "PS:DropShadowGreenStrength"),
                             ds("DROP_SHADOW_UNDER_BLUE", "PS:DropShadowColor", "PS:DropShadowStrength"),
                         ]
+                    },
+                    vertex_ao_alpha: (pbr && m.flag("VERTEX_AO")).then(|| m.float("VS:VertexAoAlpha").unwrap_or(0.0)),
+                    // shortcut: tint/atten defaults (white, 1) are assumed, not read from the shader;
+                    // EMISSIVE_MAP_RED compiles to no code in every shipped permutation
+                    emissive: {
+                        let em = |flag: &str, c: &str| {
+                            (pbr && m.flag(flag)).then(|| {
+                                let t = uv(&format!("PS:Em{c}TintColor"), [1.0; 4]);
+                                let f = |k: &str, d: f32| m.float(&format!("PS:Em{c}{k}")).unwrap_or(d);
+                                ([t[0], t[1], t[2]], f("Atten", 1.0), f("Coverage", 0.0), f("Invert", 0.0))
+                            })
+                        };
+                        [None, em("EMISSIVE_MAP_GREEN", "Green"), em("EMISSIVE_MAP_BLUE", "Blue")]
                     },
                     macro_normal: (lite && m.flag("TERRAIN_MACRO")).then(|| tex("TerrainMacroMap")).flatten().map(|t| {
                         let s = uv("VS:MacroUvScale", [1.0; 4]);

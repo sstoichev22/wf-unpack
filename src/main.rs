@@ -1072,6 +1072,14 @@ fn auto_materials(
                             mat.images.push((slot, file));
                         }
                     }
+                    if let Some((img, strength)) = &b.emissive {
+                        let model = material::output_stem(model_path.trim_end_matches(".fbx"));
+                        let file = format!("{model}_{stem}_emissive.png");
+                        fs::write(out.join(&file), img.to_png()?)?;
+                        mat.images.retain(|(s, _)| *s != gltf::Slot::Emissive);
+                        mat.images.push((gltf::Slot::Emissive, file));
+                        (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], *strength);
+                    }
                     (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
                     mat.layered = true;
                     eprintln!("material {}: layers baked over UV1", plan.name);
