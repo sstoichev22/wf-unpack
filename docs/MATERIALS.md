@@ -79,8 +79,10 @@ models:
 
 Not reproduced (counted per slot by `check-materials`):
 
-- The extra blend of `TINT_MASK_PACK_MAP_BLEND` (927; tinted like
-  `TINT_MASK_PACK_MAP` otherwise) and `TINT_MASK_PACKMAP` (170).
+- The room and curtain layers of `ParallaxWindowDeferred` windows
+  (`DETAILING=TINT_MASK_PACKMAP`, 170): they depend on the view direction; the
+  glass and frames come from `TX:GlassPackMap` (tint quadrants in alpha) and
+  `TX:GlassNormalMap`.
 - Vertex-colour tinting and layer blending (`VERTEX_*_TINT_STACK`, `LAYERS=`):
   only the first layer is used.
 - `TINT_COLOR`/`TINT_CHANNELS` and other rarer `DETAILING` modes.
@@ -90,3 +92,33 @@ Not reproduced (counted per slot by `check-materials`):
 - Opacity maps, detail maps, ambient-occlusion maps and vertex AO; the wet
   albedo squaring, the hue fix-up of multi-tint emission and the `CLOAK` effect.
 - Weapon skins and other material overrides outside the model's own list.
+
+## Environment blends baked over UV1
+
+Several environment families mix maps from two UV sets and per-vertex values, which one
+glTF texture per slot cannot express. On these meshes UV0 tiles (up to 56 layers deep)
+while UV1 is unique (overlap 1.00-1.02 on the sampled models), so `src/envbake.rs` bakes
+the blend over UV1 and the glTF material reads texCoord 1. Each formula was read from the
+family's pixel and vertex permutations (`tools/shadertools`):
+
+- `ArchitecturalFillDeferred` with `DETAILING=VERTEX_TINT_STACK` (permutation 799C01, vertex
+  8000): the vertex shader picks a tint and roughness/specular/detail multipliers from
+  `VS:BaseTintColor`, `TintColor0-3` by bits 8-14 of `|position.w|` (above 0.45 a trim-sheet
+  vertex); the pixel shader takes `UvOnePackMap` over UV1 or the trim `PackMap1` over UV0,
+  height-blends the auxiliary `UvOnePackMap2` by vertex byte 11, and applies `MacroPackMap`
+  AO, roughness and emission, the trim `EmissiveMap1` and the detail normal.
+- `PBRFillDeferred` with `PACKMAP=PACK_MAP_BLEND` and `TINT_MASK_PACK_MAP_BLEND` or
+  `TINT_COLOR_BLEND`: `PackMap`/`PackMap1` (with their normals and tints) blended by the
+  same vertex value, through `HeightMap` (`HEIGHT_MAP_BLENDING`, `RED_HEIGHT_OPACITY`),
+  `UP_BLEND_BIAS`, a `DiffuseMap` first layer and, with `UV_TILE`, `PS:UvScale` per layer.
+- `RockFillDeferred`: two detail pack maps blended by the shape map and vertex value through
+  their heights, the `UP_BLEND`/`CREASE_BLEND` extra layer, the shape map's brightness and AO,
+  and `SHAPE_ALPHA=TINT_GRADIENT`.
+
+Left out: lightmaps, per-object random UV offsets and mesh-scale tiling, distance fades
+and stochastic tiling.
+
+The 188 slots whose material is not in Packages.bin name 91 materials: 84 are an empty
+name (`""`, the slot has no material) and 7 (e.g.
+`/Lotus/Objects/Grineer/Structural/Rocks/RockDesertD`, `/EE/Types/Editor/InvisMat`) are in no
+package at all, `H.Misc` included, so there is nothing to fall back to.

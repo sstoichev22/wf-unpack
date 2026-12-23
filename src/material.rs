@@ -276,7 +276,10 @@ impl Plan {
         // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
         let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP"))
             .then(|| tex("PackMap"))
-            .flatten();
+            .flatten()
+            // ParallaxWindowDeferred (permutation 133): TX:GlassPackMap is a pack map with the
+            // tint quadrants in alpha; the room and curtain layers behind it depend on the view
+            .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassPackMap")).flatten());
         let roughness_const = m.float("PS:Roughness").unwrap_or(0.5);
         // Pack map channels, worked out from the content: R = metal mask (specular level
         // when SPECULARMAP_IS_METALMAP=0), G = grey albedo (0.99 correlation with the
@@ -315,7 +318,8 @@ impl Plan {
             || m.flag("NORMAL_MAP")
             || (char_layers && m.get("NORMALS").is_none()))
         .then(|| tex("NormalMap"))
-        .flatten();
+        .flatten()
+        .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
         const LAYER: [&str; 3] = ["Red", "Green", "Blue"];
         let layers = (!char_layers && m.get("LAYERS").is_some())
             .then(|| {
@@ -468,8 +472,11 @@ impl Plan {
                 tint_from(tex("MacroPackMap"), MaskLayout::PackAlphaQuadrants)
             }
             Some("TINT_MASK") => tint_from(tex("TintMask"), MaskLayout::Channels),
-            Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND") => {
+            Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND" | "TINT_MASK_PACKMAP") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
+                if m.get("DETAILING") == Some("TINT_MASK_PACKMAP") {
+                    unsupported.push("parallax window room and curtains (view-dependent)".into());
+                }
                 if m.get("DETAILING") == Some("TINT_MASK_PACK_MAP_BLEND") {
                     unsupported.push("DETAILING=TINT_MASK_PACK_MAP_BLEND (blend part)".into());
                 }
