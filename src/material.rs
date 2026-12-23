@@ -196,6 +196,40 @@ pub struct Layers {
     pub inverted: [f32; 3],
 }
 
+/// CharacterFillDeferred LAYERS=X4: four tileable materials (black, red, green, blue) blended by the
+/// tint or material mask, weathered by the per-mesh details map (R scratch, G grime, A macro roughness).
+/// Order of every `[_; 4]`: black, red, green, blue; `[_; 5]` adds the untintable values last.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharX4 {
+    pub details: Option<String>,
+    /// TX:MaterialMask, which picks the layers instead of the tint mask (MATERIAL_MASK=RGB/RGBA).
+    pub material_mask: Option<String>,
+    /// The mask's channels holding the red, green and blue layer weights (0 = R).
+    pub weight_channels: [usize; 3],
+    /// TINT_PACK=TINT_MASK_RGBA: BaseTintColor under TintColor0-3 by R, G, B, A; else TintColor0 under 1-3 by R, G, B.
+    pub tint_rgba: bool,
+    /// TX:<Layer>PackMap: R specular (or metal), G grey albedo, B roughness.
+    pub pack: [Option<String>; 4],
+    pub normal: [Option<String>; 4],
+    /// PS:UvScale01 / UvScale23: UV0 tiling per layer.
+    pub uv_scale: [[f32; 2]; 4],
+    /// PS:<Layer>Params: scratch diffuse atten, painted, scratch roughness, workflow (> 0.5 metal).
+    pub params: [[f32; 4]; 4],
+    /// PS:GrimeTintColor<Layer> (w: multiply rather than replace), then PS:GrimeTintColor.
+    pub grime_tint: [[f32; 4]; 5],
+    pub grime_roughness: [f32; 5],
+    pub layer_normal_strength: [f32; 4],
+    /// PS:ScratchGrimeNormalStrength: scratch, grime, flatten amount.
+    pub scratch_grime_normal: [f32; 3],
+    /// PS:UntintableMetalness, UntintableRoughness, UntintableValueStrength.
+    pub untintable: [f32; 3],
+    pub grime_affects_metalness: f32,
+    pub grime_specular_addition: f32,
+    pub clamp_tint: f32,
+    /// MACRO_ROUGHNESS: the details map's alpha is a roughness floor.
+    pub macro_roughness: bool,
+}
+
 /// Where the four tint mask layers are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskLayout {
@@ -255,6 +289,8 @@ pub struct Plan {
     /// LAYERS=X3 blending, baked over the second UV set when the mesh has one; `albedo` and
     /// `normal` then hold the red layer alone, for previews without geometry.
     pub layers: Option<Layers>,
+    /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
+    pub char_x4: Option<CharX4>,
 }
 
 impl Plan {
@@ -410,7 +446,11 @@ impl Plan {
                     .or_else(|| tex("TintMask"))
             })
             .flatten();
-        if albedo == Source::Constant(1.0) && x4_mask.is_some() {
+        let char_x4 = (x4_mask.is_some()
+            && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterFillDeferred.hlsl")))
+        .then(|| char_x4(m, &tex))
+        .filter(|x| x.pack.iter().any(Option::is_some));
+        if albedo == Source::Constant(1.0) && x4_mask.is_some() && char_x4.is_none() {
             if let Some(d) = tex("DetailsAoMap").or_else(|| tex("MacroPackMap")) {
                 albedo = Source::Channel(d, 2);
                 unsupported.push("X4 tileable layers (AO + layer tint only)".into());
@@ -505,6 +545,7 @@ impl Plan {
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             vertex_tints,
             layers,
+            char_x4,
             name: m.path.rsplit('/').next().unwrap_or_default().to_string(),
             albedo,
             diffuse_color: m
@@ -540,6 +581,38 @@ impl Plan {
                 self.emissive_lo = e.map(crate::pbr::srgb_to_linear);
             }
         }
+    }
+}
+
+/// The CharacterFillDeferred X4 inputs of a material (shader permutations 3620F, 766CB, 9661B).
+fn char_x4(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> CharX4 {
+    const L: [&str; 4] = ["Black", "Red", "Green", "Blue"];
+    let c = |k: &str, d: [f32; 4]| m.color(&format!("PS:{k}")).unwrap_or(d);
+    let f = |k: &str, d: f32| m.float(&format!("PS:{k}")).unwrap_or(d);
+    let (uv01, uv23) = (c("UvScale01", [1.0; 4]), c("UvScale23", [1.0; 4]));
+    let mm = m.get("MATERIAL_MASK").filter(|v| *v != "NONE");
+    let material_mask = mm.and_then(|_| tex("MaterialMask"));
+    let tint_rgba = m.get("TINT_PACK") == Some("TINT_MASK_RGBA");
+    let rgba = if material_mask.is_some() { mm == Some("MATERIAL_MASK_RGBA") } else { tint_rgba };
+    let sgn = c("ScratchGrimeNormalStrength", [1.0, 0.6, 0.5, 1.0]);
+    CharX4 {
+        details: tex("DetailsAoMap"),
+        material_mask,
+        weight_channels: if rgba { [1, 2, 3] } else { [0, 1, 2] },
+        tint_rgba,
+        pack: L.map(|l| tex(&format!("{l}PackMap"))),
+        normal: L.map(|l| tex(&format!("{l}NormalMap"))),
+        uv_scale: [[uv01[0], uv01[1]], [uv01[2], uv01[3]], [uv23[0], uv23[1]], [uv23[2], uv23[3]]],
+        params: L.map(|l| c(&format!("{l}Params"), [1.0; 4])),
+        grime_tint: std::array::from_fn(|i| c(&format!("GrimeTintColor{}", L.get(i).unwrap_or(&"")), [0.5; 4])),
+        grime_roughness: std::array::from_fn(|i| f(&format!("GrimeRoughness{}", L.get(i).unwrap_or(&"")), 0.82)),
+        layer_normal_strength: c("LayerNormalStrength", [1.0; 4]),
+        scratch_grime_normal: [sgn[0], sgn[1], sgn[2]],
+        untintable: [f("UntintableMetalness", 1.0), f("UntintableRoughness", 0.2), f("UntintableValueStrength", 0.0)],
+        grime_affects_metalness: f("GrimeAffectsMetalness", 0.0),
+        grime_specular_addition: f("GrimeSpecularAdditionStrength", 0.2),
+        clamp_tint: f("ClampTintColor", 1.0),
+        macro_roughness: m.flag("MACRO_ROUGHNESS"),
     }
 }
 

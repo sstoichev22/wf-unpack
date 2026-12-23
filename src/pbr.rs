@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use crate::cache::Package;
 use crate::header::CommonHeader;
-use crate::material::{self, MaskLayout, Material, Plan, Source};
+use crate::material::{self, CharX4, MaskLayout, Material, Plan, Source};
 use crate::packages::{PackagesBin, TextReader};
 use crate::texture::{Texture, TexturePackages};
 
@@ -521,14 +521,18 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
 
     // Base colour and metallic-roughness
     let albedo = loader.source(&plan.albedo)?;
+    let x4 = match &plan.char_x4 {
+        Some(x) => Some(bake_char_x4(plan, x, &mut loader)?),
+        None => None,
+    };
     let tint = match &plan.tint {
-        Some(t) => Some((
+        Some(t) if x4.is_none() => Some((
             loader.get(&t.mask)?,
             t.layout,
             t.colors.map(|c| [c[0], c[1], c[2]]),
             t.base,
         )),
-        None => None,
+        _ => None,
     };
     let rough_img = loader.source(&plan.roughness)?;
     let metal_img = loader.source(&plan.metalness)?;
@@ -653,6 +657,11 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
     };
 
     let alpha_mask = plan.hair_tint.is_some() && base_color.is_some();
+    let (base_color, base_color_factor, metallic_roughness, metallic_factor, roughness_factor, normal) =
+        match x4 {
+            Some((b, mr, n)) => (Some(b), [1.0; 4], Some(mr), 1.0, 1.0, Some(n)),
+            None => (base_color, base_color_factor, metallic_roughness, metallic_factor, roughness_factor, normal),
+        };
     Ok(Baked {
         base_color,
         base_color_factor,
@@ -665,6 +674,162 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         emissive_strength,
         alpha_mask,
     })
+}
+
+/// One texel's inputs to [`x4_texel`]: tint mask (0..1), the red/green/blue layer weights, the
+/// untintable amount, the details map (R scratch, G grime, B AO, A macro roughness) and each
+/// layer's pack map (R specular or metal, G grey albedo, B roughness; linear).
+pub struct X4Sample {
+    pub tint: [f32; 4],
+    pub weights: [f32; 3],
+    pub untint: f32,
+    pub details: [f32; 4],
+    pub pack: [[f32; 3]; 4],
+}
+
+/// The sequential layer blend of CharacterFillDeferred: black, lerped to the untintable value by
+/// `u`, then to red, green and blue by their weights.
+fn x4_blend(q: [[f32; 4]; 5], u: f32, w: [f32; 3]) -> [f32; 4] {
+    let lerp = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
+    let mut v = lerp(q[0], q[4], u);
+    for i in 0..3 {
+        v = lerp(v, q[i + 1], w[i]);
+    }
+    v
+}
+
+/// Linear base colour, metalness and roughness of one X4 texel, as CharacterFillDeferred writes its
+/// G-buffer (pixel shader permutation 3620F frame 0; 766CB and 9661B for the material-mask and RGB
+/// tint variants). `tints` are TintColor0-3 and `base` BaseTintColor.
+pub fn x4_texel(x: &CharX4, tints: &[[f32; 3]; 4], base: [f32; 3], s: &X4Sample) -> ([f32; 3], f32, f32) {
+    let (u, w, [scratch, grime, _, macro_rough]) = (s.untint, s.weights, s.details);
+    let one = |v: f32| [v, 0.0, 0.0, 0.0];
+    let layer = |k: usize| std::array::from_fn::<_, 4, _>(|i| one(s.pack[i][k]));
+    let g4 = x4_blend(x.grime_tint, u, w);
+    let a = layer(1); // grey albedo has no untintable value: black stands in
+    let pg = x4_blend([a[0], a[1], a[2], a[3], a[0]], u, w)[0];
+    let p = x4_blend([x.params[0], x.params[1], x.params[2], x.params[3], x.params[0]], u, w);
+    let scr = 1.0 + p[0] * scratch;
+    let alb: [f32; 3] = std::array::from_fn(|k| {
+        let replace = pg + (g4[k] - pg) * (1.0 - g4[3]) * grime;
+        replace * (1.0 + (g4[k] - 1.0) * g4[3] * grime) * scr
+    });
+    let r = layer(0);
+    let spec = x4_blend([r[0], r[1], r[2], r[3], one(x.untintable[0])], u, w)[0];
+    let spec = (spec + x.grime_specular_addition * grime).clamp(0.0, 1.0);
+    let sp = scratch * p[1];
+    let mw = grime * x.grime_affects_metalness + sp;
+    let metal = (spec + mw).clamp(0.0, 1.0);
+    let wf = (mw + p[3]).clamp(0.0, 1.0);
+    let f0: [f32; 3] = std::array::from_fn(|k| {
+        let m = 0.04 + (alb[k] - 0.04) * metal;
+        spec + (m - spec) * wf
+    });
+    // Tint stack, pulled towards 0.65 where scratches cut the paint, doubled and length-clamped
+    let mut t = if x.tint_rgba { base } else { tints[0] };
+    let stack: &[[f32; 3]] = if x.tint_rgba { &tints[..] } else { &tints[1..] };
+    for (c, m) in stack.iter().zip(s.tint) {
+        t = std::array::from_fn(|k| t[k] + (c[k] - t[k]) * m);
+    }
+    let t = t.map(|c| c + (0.65 - c) * sp);
+    let len = t.iter().map(|c| (2.0 * c + 1e-4).powi(2)).sum::<f32>().sqrt();
+    let t = t.map(|c| {
+        let n = (2.0 * c + 1e-4) / len * len.max(0.01);
+        2.0 * c + (n - 2.0 * c) * x.clamp_tint
+    });
+    let diffuse: [f32; 3] = std::array::from_fn(|k| alb[k] * t[k]);
+    let m = ((f0.iter().fold(0.0f32, |a, &b| a.max(b)) - 0.08) * 3.125).clamp(0.0, 1.0);
+    let (color, metallic) = if wf > 0.5 {
+        (diffuse, metal)
+    } else {
+        (std::array::from_fn(|k| diffuse[k] + (f0[k] * t[k] - diffuse[k]) * m), m)
+    };
+    let b = layer(2);
+    let mut rough = x4_blend([b[0], b[1], b[2], b[3], one(x.untintable[1])], u, w)[0];
+    if x.macro_roughness {
+        rough = rough.max(macro_rough);
+    }
+    let gr = x4_blend(x.grime_roughness.map(one), u, w)[0];
+    let rough = (rough + (gr - rough) * grime) * (1.0 + (p[2] - 1.0) * scratch);
+    (color, metallic, rough.clamp(0.04, 1.0))
+}
+
+/// Bakes a CharacterFillDeferred X4 material at the size of its largest per-mesh map: base colour,
+/// metallic-roughness and normal (layer normals added to the mesh normal, flattened by scratches
+/// and grime). shortcut: tiled layers are point-sampled, so layers tiled past the bake size alias;
+/// AO (details B, CurvatureStrength) is dropped, as glTF output has no occlusion image here.
+fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, Image, Image)> {
+    let opt = |l: &mut Loader, p: &Option<String>| p.as_deref().map(|p| l.get(p)).transpose();
+    let tint = plan.tint.as_ref();
+    let mask = match tint {
+        Some(t) => Some(loader.get(&t.mask)?),
+        None => None,
+    };
+    let details = opt(loader, &x.details)?;
+    let mmask = opt(loader, &x.material_mask)?;
+    let normal = opt(loader, &plan.normal)?;
+    let pack: Vec<_> = x.pack.iter().map(|p| opt(loader, p)).collect::<Result<_>>()?;
+    let lnorm: Vec<_> = x.normal.iter().map(|p| opt(loader, p)).collect::<Result<_>>()?;
+    let (w, h) = largest([mask.as_deref(), details.as_deref(), mmask.as_deref(), normal.as_deref()])
+        .unwrap_or((1024, 1024));
+    let tints = tint.map_or([[0.5; 3]; 4], |t| t.colors.map(|c| [c[0], c[1], c[2]]));
+    let base = tint.map_or([0.5; 3], |t| t.base);
+    let f = |v: u8| f32::from(v) / 255.0;
+    let (mut bc, mut mr, mut nm) = (Image::new(w, h), Image::new(w, h), Image::new(w, h));
+    for y in 0..h {
+        for xx in 0..w {
+            let (u, v) = ((xx as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+            let tm = mask.as_ref().map_or([0; 4], |i| i.sample(xx, y, w, h)).map(f);
+            let wm = mmask.as_ref().map_or(tm, |i| i.sample(xx, y, w, h).map(f));
+            let weights = x.weight_channels.map(|c| wm[c]);
+            // UntintableValueStrength applies where the RGBA mask's red (untintable) is clear
+            let untint = (1.0 - if x.weight_channels[0] == 1 { wm[0] } else { tm[0] }).clamp(0.0, 1.0)
+                * x.untintable[2];
+            let det = details.as_ref().map_or([0; 4], |i| i.sample(xx, y, w, h)).map(f);
+            let lp: [[u8; 4]; 4] = std::array::from_fn(|k| {
+                let [su, sv] = x.uv_scale[k];
+                pack[k].as_ref().map_or([0, 128, 128, 0], |i| sample_wrap(i, u * su, v * sv))
+            });
+            let s = X4Sample {
+                tint: tm,
+                weights,
+                untint,
+                details: det,
+                pack: lp.map(|p| [srgb_u8_to_linear(p[0]), srgb_u8_to_linear(p[1]), srgb_u8_to_linear(p[2])]),
+            };
+            let (c, metal, rough) = x4_texel(x, &tints, base, &s);
+            let c = c.map(|v| to_u8(linear_to_srgb(v.clamp(0.0, 1.0))));
+            bc.put(xx, y, [c[0], c[1], c[2], 255]);
+            mr.put(xx, y, [255, to_u8(rough), to_u8(metal), 255]);
+            // Normals: DirectX tangent space, xy from each map's red and green
+            let xy = |i: Option<&Rc<Image>>, k: usize| {
+                i.map_or([0.0; 2], |i| {
+                    let [su, sv] = x.uv_scale[k];
+                    let p = sample_wrap(i, u * su, v * sv);
+                    [f(p[0]) * 2.0 - 1.0, f(p[1]) * 2.0 - 1.0]
+                })
+            };
+            let ln: [[f32; 4]; 4] = std::array::from_fn(|k| {
+                let n = xy(lnorm[k].as_ref(), k);
+                let st = x.layer_normal_strength[k];
+                [n[0] * st, n[1] * st, 0.0, 0.0]
+            });
+            let nb = x4_blend([ln[0], ln[1], ln[2], ln[3], ln[0]], 0.0, weights);
+            let [ss, gs, flat] = x.scratch_grime_normal;
+            let (sc, gr) = (det[0], det[1]);
+            let flat = (1.0 - (gr * gs + (sc * ss - gr * gs) * sc) * flat).clamp(0.0, 1.0);
+            let b = normal.as_ref().map_or([0.0; 2], |i| {
+                let p = i.sample(xx, y, w, h);
+                [f(p[0]) * 2.0 - 1.0, f(p[1]) * 2.0 - 1.0]
+            });
+            let z = (1.0 - b[0] * b[0] - b[1] * b[1]).max(0.0).sqrt();
+            let n = [b[0] + nb[0] * flat, b[1] + nb[1] * flat, z];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+            let n = n.map(|c| to_u8(c / l * 0.5 + 0.5));
+            nm.put(xx, y, [n[0], 255 - n[1], n[2], 255]);
+        }
+    }
+    Ok((bc, mr, nm))
 }
 
 #[cfg(test)]
@@ -765,6 +930,7 @@ mod tests {
             hair_tint: None,
             vertex_tints: None,
             layers: None,
+            char_x4: None,
         };
         let b = bake(&plan, &mut packages).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -939,5 +1105,48 @@ mod tests {
         // Half paint: high spots of the layer win, low spots lose
         assert!(layer_weight(0.5, Some(0.9), 0.1) > 0.9);
         assert!(layer_weight(0.5, Some(0.1), 0.1) < 0.1);
+    }
+
+    #[test]
+    fn x4_texel_follows_character_fill() {
+        let x = CharX4 {
+            details: None,
+            material_mask: None,
+            weight_channels: [1, 2, 3],
+            tint_rgba: true,
+            pack: Default::default(),
+            normal: Default::default(),
+            uv_scale: [[1.0; 2]; 4],
+            params: [[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.0], [1.0; 4], [1.0; 4]],
+            grime_tint: [[0.5; 4]; 5],
+            grime_roughness: [0.82; 5],
+            layer_normal_strength: [1.0; 4],
+            scratch_grime_normal: [1.0, 0.6, 0.5],
+            untintable: [1.0, 0.2, 0.0],
+            grime_affects_metalness: 0.0,
+            grime_specular_addition: 0.2,
+            clamp_tint: 0.0,
+            macro_roughness: true,
+        };
+        let tints = [[0.25, 0.25, 0.25], [0.5, 0.0, 0.0], [0.0; 3], [0.0; 3]];
+        // Red layer only (spec workflow, spec 0.04, grey 0.5, rough 0.3), clean, tinted by T1
+        let s = X4Sample {
+            tint: [1.0, 1.0, 0.0, 0.0],
+            weights: [1.0, 0.0, 0.0],
+            untint: 0.0,
+            details: [0.0, 0.0, 1.0, 0.1],
+            pack: [[1.0, 1.0, 1.0], [0.04, 0.5, 0.3], [1.0; 3], [1.0; 3]],
+        };
+        let (c, metal, rough) = x4_texel(&x, &tints, [0.5; 3], &s);
+        // Tint doubled: T0 (0.25) lerped to T1 by g = 1 → (0.5, 0, 0) × 2 = (1, 0, 0); F0 < 0.08 → no metal
+        assert!((c[0] - 0.5).abs() < 1e-3 && c[1].abs() < 1e-3 && metal == 0.0);
+        assert!((rough - 0.3).abs() < 1e-4, "macro roughness 0.1 is below the layer's 0.3");
+        // Full grime: albedo lerps half way to the grime tint (alpha 0.5), then is multiplied by
+        // lerp(1, grime, 0.5): 0.5 × 0.75 = 0.375. Grime adds 0.2 specular (F0 0.24), so the
+        // specular colour (0.24) takes half the base colour: 0.3075. Roughness becomes GrimeRoughness
+        let g = X4Sample { details: [0.0, 1.0, 1.0, 0.1], ..s };
+        let (c, metal, rough) = x4_texel(&x, &tints, [0.5; 3], &g);
+        assert!((c[0] - 0.3075).abs() < 1e-3, "{c:?}");
+        assert!((metal - 0.5).abs() < 1e-3 && (rough - 0.82).abs() < 1e-4);
     }
 }
