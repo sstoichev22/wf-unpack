@@ -109,6 +109,8 @@ use crate::header::CommonHeader;
 
 pub const KIND_STATIC: u16 = 102;
 pub const KIND_SKINNED: u16 = 281;
+/// Baked patch meshes (`PatchEntity` `PatchMesh`), read with the type 281 layout.
+pub const KIND_PATCH: u16 = 299;
 /// Level geometry with the packed vertices of type 102 (`N_a.fbx`).
 pub const KIND_LEVEL_PACKED: u16 = 105;
 /// Level geometry with float positions, all in `B.` (`N_c.fbx`, CSG zones).
@@ -277,7 +279,12 @@ fn read_material_paths(r: &mut Reader) -> Result<Vec<String>> {
 
 impl ModelHeader {
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let common = CommonHeader::parse(data).context("common header")?;
+        let mut common = CommonHeader::parse(data).context("common header")?;
+        let patch = common.kind == KIND_PATCH;
+        if patch {
+            // A baked patch mesh (PatchEntity grid of instances) is a skinned mesh with one bone per grid cell.
+            common.kind = KIND_SKINNED;
+        }
         ensure!(
             matches!(
                 common.kind,
@@ -410,7 +417,8 @@ impl ModelHeader {
             body_vertex_count <= vertex_count && body_index_count <= index_count,
             "B. counts {body_vertex_count}/{body_index_count} exceed the totals {vertex_count}/{index_count}"
         );
-        if common.kind == KIND_DEFORMABLE {
+        if common.kind == KIND_DEFORMABLE || patch {
+            // shortcut: a patch mesh's trailing PatchInfo block (source mesh name, scatter settings) is not decoded
             // shortcut: the deformation (soft-body) block after the mesh table is not decoded; the render mesh is read as type 102
             r.rest();
             return Ok(ModelHeader { common, bounds_min, bounds_max, vertex_count, index_count, morph_count, bone_count,
