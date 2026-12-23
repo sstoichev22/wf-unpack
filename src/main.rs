@@ -1334,7 +1334,7 @@ fn model_cmd(
             eprintln!("no Materials= list; using an entity's OverrideMaterial {list:?}");
             slots = list.clone();
         } else if let Some(list) =
-            wf_unpack::level::instance_materials(game, &HashSet::from([path.to_string()]))?.remove(path)
+            wf_unpack::level::instance_material_index(game)?.remove(path)
         {
             eprintln!("no Materials= list; using a level instance's OverrideMaterial {list:?}");
             slots = list;
@@ -1744,7 +1744,8 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
         .filter(|(_, h)| h.materials().is_empty())
         .map(|(e, _)| e.path.clone())
         .collect();
-    let level_materials = wf_unpack::level::instance_materials(game, &wanted)?;
+    let mut level_materials = wf_unpack::level::instance_material_index(game)?;
+    level_materials.retain(|m, _| wanted.contains(m));
     let mut outcomes: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut note = |key: String, example: &str| {
         outcomes

@@ -227,7 +227,7 @@ pub fn apply_vertex_ao(baked: &mut Baked, tris: &[[LayerVertex; 3]]) {
         }
     }
     for (c, a) in mr.rgba.as_chunks_mut::<4>().0.iter_mut().zip(ao) {
-        c[0] = to_u8(f32::from(c[0]) / 255.0 * if a < 0.0 { 1.0 } else { a });
+        c[0] = to_u8((f32::from(c[0]) / 255.0 * if a < 0.0 { 1.0 } else { a }).powf(baked.ao_power));
     }
     baked.occlusion = true;
 }
@@ -642,6 +642,8 @@ pub struct Baked {
     pub alpha_cutoff: Option<f32>,
     /// The metallic-roughness image holds occlusion in its red channel.
     pub occlusion: bool,
+    /// Occlusion is raised to this power once vertex AO is in (hair: PS:AOPower, cb61.x).
+    pub ao_power: f32,
 }
 
 /// Halves an image until its longer side is at most `max`, or a side is 1 pixel (a box filter
@@ -889,7 +891,8 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         None => (None, [0.0; 3], 1.0),
     };
 
-    let alpha_cutoff = plan.alpha_cutoff.filter(|_| base_color.is_some() || plan.pbr_detail.is_some());
+    let alpha_cutoff =
+        plan.alpha_cutoff.filter(|_| base_color.is_some() || plan.pbr_detail.is_some() || plan.char_x4.is_some());
     let (base_color, base_color_factor, mut metallic_roughness, mut metallic_factor, mut roughness_factor, normal) =
         match x4 {
             Some((b, mr, n)) => (Some(b), [1.0; 4], Some(mr), 1.0, 1.0, Some(n)),
@@ -897,12 +900,14 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         };
     let mut occlusion = plan.char_x4.as_ref().is_some_and(|x| x.curvature > 0.0);
     if let (Some(d), Some(i), None) = (plan.hair_details, albedo.as_deref(), &metallic_roughness) {
-        // HAIR_DETAILS occlusion: lerp(1, diffuse G, HairDetailsParams.y) (180C8001).
-        // shortcut: the shader also raises it to cb61.x per colour and scales by vertex green
+        // HAIR_DETAILS occlusion (180C8001): (lerp(1, diffuse G, HairDetailsParams.y) × vertex green
+        // × sqrt(strand G))^AOPower, then per colour ao^(1 - c) with o3.w the brightest.
+        // shortcut: the tiled strand map and the per-colour lift are left out
+        let pow = if plan.vertex_ao { 1.0 } else { plan.ao_power }; // else apply_vertex_ao raises it
         let mut mr = Image::new(i.width, i.height);
         let (r, m) = (to_u8(roughness_factor), to_u8(metallic_factor));
         for (o, p) in mr.rgba.as_chunks_mut::<4>().0.iter_mut().zip(i.rgba.as_chunks::<4>().0) {
-            *o = [to_u8(1.0 + (f32::from(p[1]) / 255.0 - 1.0) * d[1]), r, m, 255];
+            *o = [to_u8((1.0 + (f32::from(p[1]) / 255.0 - 1.0) * d[1]).powf(pow)), r, m, 255];
         }
         (metallic_roughness, metallic_factor, roughness_factor, occlusion) = (Some(mr), 1.0, 1.0, true);
     }
@@ -918,6 +923,7 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
         emissive_strength,
         alpha_cutoff,
         occlusion,
+        ao_power: plan.ao_power,
     })
 }
 
@@ -1113,6 +1119,7 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
     let details = opt(loader, &x.details)?;
     let mmask = opt(loader, &x.material_mask)?;
     let normal = opt(loader, &plan.normal)?;
+    let opacity = opt(loader, &x.opacity)?;
     let pack: Vec<_> = x.pack.iter().map(|p| opt(loader, p)).collect::<Result<_>>()?;
     let lnorm: Vec<_> = x.normal.iter().map(|p| opt(loader, p)).collect::<Result<_>>()?;
     let (w, h) = largest([mask.as_deref(), details.as_deref(), mmask.as_deref(), normal.as_deref()])
@@ -1144,7 +1151,8 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
             };
             let (c, metal, rough) = x4_texel(x, &tints, base, &s);
             let c = c.map(|v| to_u8(linear_to_srgb(v.clamp(0.0, 1.0))));
-            bc.put(xx, y, [c[0], c[1], c[2], 255]);
+            let a = opacity.as_ref().map_or(255, |i| i.sample(xx, y, w, h)[0]);
+            bc.put(xx, y, [c[0], c[1], c[2], a]);
             // Occlusion (G-buffer o3.w): lerp(1, details blue, CurvatureStrength)
             let ao = 1.0 + (det[2] - 1.0) * x.curvature;
             mr.put(xx, y, [to_u8(ao), to_u8(rough), to_u8(metal), 255]);
@@ -1302,6 +1310,7 @@ mod tests {
             char_emission: None,
             alpha_cutoff: None,
             vertex_ao: false,
+            ao_power: 1.0,
         };
         let b = bake(&plan, &mut packages).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1499,6 +1508,7 @@ mod tests {
             clamp_tint: 0.0,
             macro_roughness: true,
             curvature: 0.0,
+            opacity: None,
         };
         let tints = [[0.25, 0.25, 0.25], [0.5, 0.0, 0.0], [0.0; 3], [0.0; 3]];
         // Red layer only (spec workflow, spec 0.04, grey 0.5, rough 0.3), clean, tinted by T1
@@ -1587,11 +1597,17 @@ mod tests {
             emissive_strength: 1.0,
             alpha_cutoff: None,
             occlusion: false,
+            ao_power: 1.0,
         };
         apply_vertex_ao(&mut b, &tris);
         let mr = b.metallic_roughness.as_ref().unwrap();
         assert!(b.occlusion && b.roughness_factor == 1.0);
         assert_eq!(mr.sample(0, 3, 4, 4)[..3], [128, to_u8(0.6), to_u8(0.2)]);
         assert_eq!(mr.sample(3, 0, 4, 4)[0], 128, "dilated");
+        // Hair: AOPower 0.5 takes the square root
+        b.metallic_roughness = None;
+        b.ao_power = 0.5;
+        apply_vertex_ao(&mut b, &tris);
+        assert_eq!(b.metallic_roughness.as_ref().unwrap().sample(0, 3, 4, 4)[0], to_u8((128.0f32 / 255.0).sqrt()));
     }
 }

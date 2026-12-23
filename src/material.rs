@@ -410,6 +410,8 @@ pub struct CharX4 {
     pub macro_roughness: bool,
     /// `PS:CurvatureStrength` (0 with `VERTEX_AO`): occlusion is lerp(1, details blue, this).
     pub curvature: f32,
+    /// OPACITY: TX:OpacityMask red, clipped at AlphaTestValue (permutation 43634B, t12 vs cb0[65].x).
+    pub opacity: Option<String>,
 }
 
 /// Where the four tint mask layers are stored.
@@ -492,6 +494,8 @@ pub struct Plan {
     pub alpha_cutoff: Option<f32>,
     /// VERTEX_AO: occlusion is the mesh's vertex AO byte (see [`crate::pbr::apply_vertex_ao`]).
     pub vertex_ao: bool,
+    /// Power on occlusion: hair's PS:AOPower (HairFillDeferred cb61.x), else 1.
+    pub ao_power: f32,
 }
 
 /// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
@@ -838,7 +842,8 @@ impl Plan {
         let diffuse_albedo = tex("DiffuseMap").is_some_and(|d| albedo == Source::Rgb(d))
             || pbr_detail.as_ref().is_some_and(|d| d.diffuse.is_some());
         // shortcut: hair clips dithered (A·HairDetailsParams.w against noise); AlphaTestValue stands in
-        let alpha_cutoff = (hair || m.flag("AlphaTest") && diffuse_albedo)
+        let clip_map = diffuse_albedo || char_x4.as_ref().is_some_and(|x| x.opacity.is_some());
+        let alpha_cutoff = (hair || m.flag("AlphaTest") && clip_map)
             .then(|| m.float("AlphaTestValue").unwrap_or(0.5));
         Plan {
             arch,
@@ -846,6 +851,7 @@ impl Plan {
             rock,
             alpha_cutoff,
             vertex_ao: m.flag("VERTEX_AO"),
+            ao_power: if hair { m.float("PS:AOPower").unwrap_or(1.0) } else { 1.0 },
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
@@ -943,6 +949,7 @@ fn char_x4(m: &Material, tex: &impl Fn(&str) -> Option<String>) -> CharX4 {
         macro_roughness: m.flag("MACRO_ROUGHNESS"),
         // VERTEX_AO takes occlusion from the vertex colour alpha instead (permutation 3346C3)
         curvature: if m.flag("VERTEX_AO") { 0.0 } else { f("CurvatureStrength", 0.0) },
+        opacity: m.flag("OPACITY").then(|| tex("OpacityMask")).flatten(),
     }
 }
 

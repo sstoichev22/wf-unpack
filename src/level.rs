@@ -1548,8 +1548,8 @@ pub fn load_description(game: &Path, level_path: &str) -> Result<LevelDescriptio
 /// Materials that level instances give models without a `Materials=` list of their own: model path
 /// → the first instance's `OverrideMaterial` (levels in path order). Static-level objects carry one
 /// material each, used for single-mesh models.
-/// shortcut: parses every level (about a minute); run it only for models nothing else resolves.
-pub fn instance_materials(game: &Path, wanted: &HashSet<String>) -> Result<BTreeMap<String, Vec<String>>> {
+/// Parses every level (about 45 s), so the whole index is cached: see [`instance_material_index`].
+fn instance_materials(game: &Path) -> Result<BTreeMap<String, Vec<String>>> {
     let mut head = Package::open_in(game, "H.AnimRetarget")?.context("no H.AnimRetarget")?;
     let mut body = Package::open_in(game, "B.AnimRetarget")?.context("no B.AnimRetarget")?;
     let mut levels: Vec<String> = head.toc.entries.iter().map(|e| e.path.clone()).filter(|p| p.ends_with(".level")).collect();
@@ -1565,7 +1565,7 @@ pub fn instance_materials(game: &Path, wanted: &HashSet<String>) -> Result<BTree
         let Ok(d) = LevelDescription::build(&raw, path, &mut types) else { continue };
         for i in &d.instances {
             let m = &d.models[i.model];
-            if wanted.contains(m) && i.materials.iter().any(|x| !x.is_empty()) {
+            if i.materials.iter().any(|x| !x.is_empty()) {
                 out.entry(m.clone()).or_insert_with(|| i.materials.clone());
             }
         }
@@ -1578,7 +1578,7 @@ pub fn instance_materials(game: &Path, wanted: &HashSet<String>) -> Result<BTree
         let Ok(s) = StaticLevel::parse(&h, &b.unwrap_or_default()) else { continue };
         for o in &s.objects {
             let (Some(m), Some(mat)) = (s.models.get(o.model as usize), s.materials.get(o.material as usize)) else { continue };
-            if wanted.contains(m) && !mat.is_empty() {
+            if !mat.is_empty() {
                 out.entry(m.clone()).or_insert_with(|| vec![mat.clone()]);
             }
         }
@@ -1586,10 +1586,45 @@ pub fn instance_materials(game: &Path, wanted: &HashSet<String>) -> Result<BTree
     Ok(out)
 }
 
+/// [`instance_materials`] for every model, cached in the temp folder as `model\tmaterial...` lines
+/// under a name holding H.AnimRetarget.toc's size and modification time, so batch exports (one
+/// process per model) parse the levels once per game build.
+pub fn instance_material_index(game: &Path) -> Result<BTreeMap<String, Vec<String>>> {
+    let meta = std::fs::metadata(game.join("H.AnimRetarget.toc")).context("no H.AnimRetarget.toc")?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let cache = std::env::temp_dir().join(format!("wf-unpack-level-materials-{}-{stamp}.tsv", meta.len()));
+    if let Ok(text) = std::fs::read_to_string(&cache) {
+        return Ok(parse_material_index(&text));
+    }
+    let index = instance_materials(game)?;
+    let text: String = index.iter().map(|(m, l)| format!("{m}\t{}\n", l.join("\t"))).collect();
+    // Write then rename, so a parallel run never reads half a file
+    let part = cache.with_extension(format!("{}.part", std::process::id()));
+    if std::fs::write(&part, text).is_ok() && std::fs::rename(&part, &cache).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    Ok(index)
+}
+
+fn parse_material_index(text: &str) -> BTreeMap<String, Vec<String>> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            Some((f.next()?.to_string(), f.map(str::to_string).collect()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::header::tests::build;
+
+    #[test]
+    fn material_index_round_trips_empty_slots() {
+        let m = parse_material_index("/A/B.fbx\t/A/M\t\t/A/N\n");
+        assert_eq!(m["/A/B.fbx"], ["/A/M", "", "/A/N"]);
+    }
     use crate::packages::PackagesBin;
 
     fn str32(out: &mut Vec<u8>, s: &str) {
