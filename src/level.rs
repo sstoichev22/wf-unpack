@@ -1545,6 +1545,47 @@ pub fn load_description(game: &Path, level_path: &str) -> Result<LevelDescriptio
     Ok(d)
 }
 
+/// Materials that level instances give models without a `Materials=` list of their own: model path
+/// → the first instance's `OverrideMaterial` (levels in path order). Static-level objects carry one
+/// material each, used for single-mesh models.
+/// shortcut: parses every level (about a minute); run it only for models nothing else resolves.
+pub fn instance_materials(game: &Path, wanted: &HashSet<String>) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut head = Package::open_in(game, "H.AnimRetarget")?.context("no H.AnimRetarget")?;
+    let mut body = Package::open_in(game, "B.AnimRetarget")?.context("no B.AnimRetarget")?;
+    let mut levels: Vec<String> = head.toc.entries.iter().map(|e| e.path.clone()).filter(|p| p.ends_with(".level")).collect();
+    levels.sort();
+    levels.dedup();
+    let bin = PackagesBin::load(game)?;
+    let mut types = TypeResolver::new(&bin)?;
+    let mut out = BTreeMap::new();
+    let mut statics = HashSet::new();
+    for path in &levels {
+        let (Ok(Some(h)), Ok(b)) = (head.read_path(path), body.read_path(path)) else { continue };
+        let Ok(raw) = RawLevel::parse(&h, &b.unwrap_or_default()) else { continue };
+        let Ok(d) = LevelDescription::build(&raw, path, &mut types) else { continue };
+        for i in &d.instances {
+            let m = &d.models[i.model];
+            if wanted.contains(m) && i.materials.iter().any(|x| !x.is_empty()) {
+                out.entry(m.clone()).or_insert_with(|| i.materials.clone());
+            }
+        }
+        statics.extend(d.static_levels);
+    }
+    let mut statics: Vec<_> = statics.into_iter().collect();
+    statics.sort();
+    for path in &statics {
+        let (Ok(Some(h)), Ok(b)) = (head.read_path(path), body.read_path(path)) else { continue };
+        let Ok(s) = StaticLevel::parse(&h, &b.unwrap_or_default()) else { continue };
+        for o in &s.objects {
+            let (Some(m), Some(mat)) = (s.models.get(o.model as usize), s.materials.get(o.material as usize)) else { continue };
+            if wanted.contains(m) && !mat.is_empty() {
+                out.entry(m.clone()).or_insert_with(|| vec![mat.clone()]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -35,7 +35,8 @@ pub struct Material {
     /// `KHR_materials_emissive_strength`, written when it is not 1.
     pub emissive_strength: f32,
     /// alphaMode MASK (cutoff 0.5, double-sided), for hair and fur cards.
-    pub alpha_mask: bool,
+    /// alphaMode MASK with this alphaCutoff (double-sided, like the game's alpha-tested cards).
+    pub alpha_cutoff: Option<f32>,
     /// Tint-stack materials: the per-vertex tints, written as COLOR_0.
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
@@ -56,7 +57,7 @@ impl Material {
             roughness_factor: 0.6,
             emissive_factor: [1.0; 3],
             emissive_strength: 1.0,
-            alpha_mask: false,
+            alpha_cutoff: None,
             vertex_tints: None,
             layered: false,
             uv1_emissive: false,
@@ -238,9 +239,9 @@ pub fn write_animated(
         if let Some(p) = &m.path {
             mat["extras"] = json!({"path": p});
         }
-        if m.alpha_mask {
+        if let Some(c) = m.alpha_cutoff {
             mat["alphaMode"] = json!("MASK");
-            mat["alphaCutoff"] = json!(0.5);
+            mat["alphaCutoff"] = json!(c);
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
@@ -488,9 +489,9 @@ impl LevelWriter {
         if let Some(p) = &m.path {
             mat["extras"] = json!({"path": p});
         }
-        if m.alpha_mask {
+        if let Some(c) = m.alpha_cutoff {
             mat["alphaMode"] = json!("MASK");
-            mat["alphaCutoff"] = json!(0.5);
+            mat["alphaCutoff"] = json!(c);
             mat["doubleSided"] = json!(true);
         }
         for (slot, file) in &m.images {
