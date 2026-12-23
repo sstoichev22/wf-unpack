@@ -1556,6 +1556,7 @@ mod tests {
             blend: None,
             rock: None,
             fx: None,
+            parallax: None,
             uv_transform: None,
             albedo_scale: [1.0; 3],
             hair_details: None,

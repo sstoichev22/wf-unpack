@@ -1049,6 +1049,28 @@ fn auto_materials(
         if let Some(fx) = &plan.fx {
             apply_fx(&mut baker, fx, &mut mat, out, &stems[path.as_str()])?;
         }
+        if let Some(px) = &plan.parallax {
+            if let Some((b, strength)) = wf_unpack::envbake::bake_parallax(px, &mut baker.textures)? {
+                let stem = &stems[path.as_str()];
+                mat.images.clear();
+                for (slot, suffix, img) in [
+                    (gltf::Slot::BaseColor, "base", Some(&b.base_color)),
+                    (gltf::Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
+                    (gltf::Slot::Normal, "normal", Some(&b.normal)),
+                    (gltf::Slot::Emissive, "emissive", b.emissive.as_ref()),
+                ] {
+                    if let Some(img) = img {
+                        let file = format!("{stem}_{suffix}.png");
+                        fs::write(out.join(&file), img.to_png()?)?;
+                        mat.images.push((slot, file));
+                    }
+                }
+                (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
+                (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], strength);
+                mat.vertex_tints = None;
+                eprintln!("material {}: parallax window baked head-on", plan.name);
+            }
+        }
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
             let triangles = pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path));

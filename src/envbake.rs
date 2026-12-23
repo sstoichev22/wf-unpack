@@ -742,9 +742,147 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
     Ok(Some(finish(&texels, size, [0.0; 3])))
 }
 
+/// ParallaxWindowDeferred: glass over an interior-mapped room (pixel permutations 1 and 11 for
+/// COMPLEX_SETUP=0, 133 with CURTAINS and the pack-map tint quadrants, 137 adding INTERIOR_GLOW).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parallax {
+    pub pack: Option<String>,
+    pub normal: Option<String>,
+    pub room: Option<String>,
+    pub curtains: Option<String>,
+    /// INTERIOR_GLOW: TX:GlowMap at the curtain UV times PS:GlowTintColor, as emission.
+    pub glow: Option<(String, [f32; 3])>,
+    /// PS:GlassTintColor: rgb doubled times the pack map's grey; alpha biases the glass weight.
+    pub glass: [f32; 4],
+    pub room_tiles: [f32; 2],
+    pub tile_select: f32,
+    pub curtain_tiles: [f32; 2],
+    /// TINT_MASK_PACKMAP (COMPLEX_SETUP): PS:TintColor0-3 over the pack map's alpha quadrants.
+    pub tints: Option<[[f32; 3]; 4]>,
+}
+
+impl Parallax {
+    pub fn from_material(m: &Material) -> Option<Parallax> {
+        if !m.props.iter().any(|(k, (v, _))| k.starts_with("Shader") && v.ends_with("/ParallaxWindowDeferred.hlsl")) {
+            return None;
+        }
+        let v2 = |k: &str, d: [f32; 2]| m.color(k).map_or(d, |c| [c[0], c[1]]);
+        let rgb = |k: &str| m.color(k).map_or([0.5; 3], |c| [c[0], c[1], c[2]]);
+        let complex = m.flag("COMPLEX_SETUP");
+        Some(Parallax {
+            pack: m.texture("GlassPackMap"),
+            normal: m.texture("GlassNormalMap"),
+            room: m.texture("RoomTexture"),
+            curtains: m.flag("CURTAINS").then(|| m.texture("CurtainsTexture")).flatten(),
+            glow: m.flag("INTERIOR_GLOW").then(|| m.texture("GlowMap")).flatten().map(|t| {
+                let c = m.color("PS:GlowTintColor").unwrap_or([1.0; 4]);
+                (t, [c[0], c[1], c[2]])
+            }),
+            glass: m.color("PS:GlassTintColor").unwrap_or([1.0, 1.0, 1.0, 0.0]),
+            room_tiles: v2("PS:RoomTiles", [1.0; 2]),
+            tile_select: m.float("PS:TileSelect").unwrap_or(1.0),
+            curtain_tiles: v2("PS:CurtainTiles", [1.0; 2]),
+            tints: (complex && m.get("DETAILING") == Some("TINT_MASK_PACKMAP"))
+                .then(|| std::array::from_fn(|k| rgb(&format!("PS:TintColor{k}")))),
+        })
+    }
+}
+
+/// Where the room atlas is read for a window point `p` (-1..1 over the pane) seen head-on: the
+/// view ray goes straight in and hits the back wall at k = 1/(1 + 1) of the way, so the room UV is
+/// p/4 + 1/2 within the tile picked by TileSelect (per-object random tile offset taken as 0).
+pub fn parallax_room_uv(p: [f32; 2], tiles: [f32; 2], select: f32) -> [f32; 2] {
+    let idx = (select - 1.0).floor() / tiles[0];
+    let tile = [idx.fract() * tiles[0], idx.floor()];
+    std::array::from_fn(|k| (p[k] * 0.25 + 0.5 + tile[k]) / tiles[k])
+}
+
+/// Bakes a [`Parallax`] window over one UV0 tile as seen head-on (N.V from the glass normal map,
+/// no fresnel beyond it): albedo = lerp(room, glass tint, saturate(curtain.a + (1 - N.V)^2 +
+/// GlassTintColor.a)). Pixel output o2 (emission) is 0 except the glow; the emissive image comes
+/// back divided by the returned strength.
+// shortcut: COMPLEX_SETUP takes the pane position from vertex bytes 11 and the layer byte; this
+// takes it from frac(UV0) as the simple setup does. Upgrade: raster the room per vertex.
+pub fn bake_parallax(px: &Parallax, packages: &mut TexturePackages) -> Result<Option<(EnvBake, f32)>> {
+    let mut load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
+        p.as_ref().map(|p| Ok(Rc::new(Image::from_texture(&packages.load(p)?)?))).transpose()
+    };
+    let (pack, normal, room, curtains) = (load(&px.pack)?, load(&px.normal)?, load(&px.room)?, load(&px.curtains)?);
+    let glow = load(&px.glow.as_ref().map(|g| g.0.clone()))?;
+    let Some(room) = room else { return Ok(None) };
+    let size = [&pack, &normal, &curtains].iter().filter_map(|i| i.as_ref().map(|i| i.width.max(i.height))).fold(512, u32::max).min(2048);
+    let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
+    let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
+    let n = size as usize * size as usize;
+    let (mut texels, mut emission) = (vec![[0.0f32; 8]; n], vec![[0.0f32; 3]; n]);
+    for y in 0..size {
+        for x in 0..size {
+            let (u, v) = ((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+            let pk = pack.as_ref().map_or([0.04, 0.5, 0.5, 0.0], |i| sample(i, u, v));
+            let nm = normal.as_ref().map_or([0.5, 0.5, 1.0, 1.0], |i| sample(i, u, v));
+            let (nx, ny) = (nm[0] * 2.0 - 1.0, nm[1] * 2.0 - 1.0);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+            let ruv = parallax_room_uv([u * 2.0 - 1.0, v * 2.0 - 1.0], px.room_tiles, px.tile_select);
+            let r = sample(&room, ruv[0], ruv[1]);
+            let cuv = [u / px.curtain_tiles[0], v / px.curtain_tiles[1]];
+            let c = curtains.as_ref().map_or([0.0; 4], |i| sample(i, cuv[0], cuv[1]));
+            let tint = match &px.tints {
+                Some(t) => {
+                    let a = |o: [f32; 2]| pack.as_ref().map_or(0.0, |i| sample(i, u * 0.5 + o[0], v * 0.5 + o[1])[3]);
+                    let ws = [a([0.0, 0.0]), a([0.5, 0.0]), a([0.0, 0.5]), a([0.5, 0.5])];
+                    let mut q = [0.5f32; 3];
+                    for (w, col) in ws.iter().zip(t) {
+                        q = std::array::from_fn(|k| lerp(q[k], col[k], *w));
+                    }
+                    q.map(|k| 2.0 * k)
+                }
+                None => [1.0; 3],
+            };
+            let w = (c[3] + (1.0 - nz.clamp(0.0, 1.0)).powi(2) + px.glass[3]).clamp(0.0, 1.0);
+            let albedo: [f32; 3] = std::array::from_fn(|k| {
+                let glass = lerp(2.0 * px.glass[k] * lin(pk[1]), lin(c[k]), c[3]);
+                lerp(lin(r[k]), glass * tint[k], w)
+            });
+            // Metalness: the pack red as a specular colour tinted by GlassTintColor (permutation 1:
+            // lerp(r, r GlassTint, saturate(1.5 r))), then saturate((max - 0.08) 3.125); the
+            // albedo output moves to that colour by the metalness
+            let spec: [f32; 3] = std::array::from_fn(|k| pk[0] * lerp(1.0, px.glass[k], (1.5 * pk[0]).clamp(0.0, 1.0)));
+            let metal = ((spec.iter().fold(0.0f32, |m, &c| m.max(c)) - 0.08) * 3.125).clamp(0.0, 1.0);
+            let albedo: [f32; 3] = std::array::from_fn(|k| lerp(albedo[k], spec[k], metal));
+            let i = (y * size + x) as usize;
+            texels[i] = [albedo[0], albedo[1], albedo[2], metal, pk[2], nx, ny, 0.0];
+            if let (Some(g), Some((_, gc))) = (&glow, &px.glow) {
+                let e = sample(g, cuv[0], cuv[1]);
+                emission[i] = std::array::from_fn(|k| lin(e[k]) * gc[k]);
+            }
+        }
+    }
+    let mut out = finish(&texels, size, [0.0; 3]);
+    let peak = emission.iter().flatten().fold(0.0f32, |m, &e| m.max(e));
+    let strength = peak.max(1.0);
+    if peak > 0.0 {
+        let mut img = Image::new(size, size);
+        for (i, e) in emission.iter().enumerate() {
+            let c = e.map(|k| to_u8(linear_to_srgb(k / strength)));
+            img.rgba[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+        out.emissive = Some(img);
+    }
+    Ok(Some((out, strength)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallax_head_on_room_uv() {
+        // Head-on the centre of the pane sees the centre of the back wall of tile TileSelect
+        assert_eq!(parallax_room_uv([0.0, 0.0], [1.0, 1.0], 1.0), [0.5, 0.5]);
+        assert_eq!(parallax_room_uv([1.0, -1.0], [1.0, 1.0], 1.0), [0.75, 0.25]);
+        // TileSelect 2 on a 4x2 atlas: second tile of the first row
+        assert_eq!(parallax_room_uv([0.0, 0.0], [4.0, 2.0], 2.0), [1.5 / 4.0, 0.25]);
+    }
 
     #[test]
     fn arch_vertex_lerps_the_stack_and_splits_trims() {

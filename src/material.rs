@@ -514,6 +514,8 @@ pub struct Plan {
     pub rock: Option<crate::envbake::Rock>,
     /// Unlit effect materials (CombinerFXFill, SkyboxFill, Emissive.hlsl), baked at time 0.
     pub fx: Option<crate::fxbake::Fx>,
+    /// ParallaxWindowDeferred windows, baked over UV0 as seen head-on.
+    pub parallax: Option<crate::envbake::Parallax>,
     /// CharacterFillDeferred X4 layering; `tint` then holds the character tint mask and colours.
     pub char_x4: Option<CharX4>,
     /// CharacterPBRDetailDeferred X3/X4 detailing; `tint` then holds the pack map's alpha quadrants.
@@ -950,9 +952,6 @@ impl Plan {
             Some("HAIR_DETAILS" | "EYE_TINT") => None,
             Some("TINT_MASK_PACK_MAP" | "TINT_MASK_PACK_MAP_BLEND" | "TINT_MASK_PACKMAP") => {
                 let tint = tint_from(packmap.clone(), MaskLayout::PackAlphaQuadrants);
-                if m.get("DETAILING") == Some("TINT_MASK_PACKMAP") {
-                    unsupported.push("parallax window room and curtains (view-dependent)".into());
-                }
                 if m.get("DETAILING") == Some("TINT_MASK_PACK_MAP_BLEND") {
                     unsupported.push("DETAILING=TINT_MASK_PACK_MAP_BLEND (blend part)".into());
                 }
@@ -1021,7 +1020,11 @@ impl Plan {
         }
         let rock = crate::envbake::Rock::from_material(m);
         let fx = crate::fxbake::Fx::from_material(m);
-        if rock.is_some() || fx.is_some() {
+        let parallax = crate::envbake::Parallax::from_material(m);
+        if parallax.is_some() {
+            unsupported.push("parallax window room seen head-on only (view-dependent)".into());
+        }
+        if rock.is_some() || fx.is_some() || parallax.is_some() {
             unsupported.retain(|u| !u.starts_with("environment layers"));
         }
         // Pack and normal maps at UV0 x PS:UvScale.xy: SnowFillDeferred (permutation 405, + time
@@ -1070,6 +1073,7 @@ impl Plan {
             blend,
             rock,
             fx,
+            parallax,
             alpha_cutoff,
             // RockFillDeferred compiles VERTEX_AO out (its define table forces it to 0, as it forces
             // USE_PACKED_SPECULAR to 1), so the material flag does nothing there

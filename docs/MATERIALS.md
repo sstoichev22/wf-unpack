@@ -116,6 +116,12 @@ family's pixel and vertex permutations (`tools/shadertools`):
   and `SHAPE_ALPHA=TINT_GRADIENT`. Its `VERTEX_AO` flag is ignored: the shader's define table
   forces `VERTEX_AO` to 0.
 
+- `ParallaxWindowDeferred`: the window as seen head-on, baked over UV0: the room atlas tile
+  (`RoomTiles`, `TileSelect`) at the back wall, the glass (`GlassTintColor` × pack grey,
+  curtains, pack-map tint quadrants) over it by curtain alpha, normal-map fresnel and
+  `GlassTintColor.a`, the shader's metalness, and `GlowMap` × `GlowTintColor` emission. The room
+  seen at an angle, the per-object random room tile and `COMPLEX_SETUP`'s vertex-placed panes
+  are left out.
 - `ArchitecturalFillDeferred` with `TX:UvOnePackMap` but another `DETAILING` mode: the same
   UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced); with
   `DETAILING=DIFFUSE_MAP` the albedo is `DiffuseMap` (UV0) times the layers' grey, untinted.
