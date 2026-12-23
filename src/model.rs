@@ -1138,6 +1138,11 @@ impl Model {
             expected_body += extra;
             physx += extra;
         }
+        // Deformable meshes with collision put cooked PhysX meshes (`NXS`) first; their sizes sit in the undecoded header block
+        if header.common.kind == KIND_DEFORMABLE && body.len() > expected_body && body.starts_with(b"NXS") {
+            physx += body.len() - expected_body;
+            expected_body = body.len();
+        }
         let expected_full = fv * (vsize + stream) + fi * 2;
         if header.morph_count > 0 && (body.len(), full.len()) != (expected_body, expected_full) {
             bail!(
