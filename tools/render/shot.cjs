@@ -13,10 +13,10 @@ const here = __dirname;
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.gltf': 'model/gltf+json', '.bin': 'application/octet-stream', '.png': 'image/png', '.hdr': 'application/octet-stream', '.json': 'application/json' };
 function findChrome() {
   if (process.env.CHROME) return process.env.CHROME;
-  const base = path.join(process.env.HOME || '', 'Library/Caches/ms-playwright');
+  const base = process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || '', 'ms-playwright') : path.join(process.env.HOME || '', 'Library/Caches/ms-playwright');
   if (fs.existsSync(base)) {
     for (const d of fs.readdirSync(base).filter((n) => n.startsWith('chromium_headless_shell')).sort().reverse()) {
-      const p = path.join(base, d, 'chrome-headless-shell-mac-arm64/chrome-headless-shell');
+      const p = path.join(base, d, process.platform === 'win32' ? 'chrome-headless-shell-win64/chrome-headless-shell.exe' : 'chrome-headless-shell-mac-arm64/chrome-headless-shell');
       if (fs.existsSync(p)) return p;
     }
   }
@@ -37,7 +37,7 @@ function findChrome() {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
-  const browser = await chromium.launch({ executablePath: findChrome(), args: ['--use-angle=metal', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const browser = await chromium.launch({ executablePath: findChrome(), args: [`--use-angle=${process.platform === 'darwin' ? 'metal' : 'swiftshader'}`, '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
   const [w, h] = (size || '1280x720').split('x').map(Number);
   const page = await browser.newPage({ viewport: { width: w, height: h } });
   let nmsg = 0;
