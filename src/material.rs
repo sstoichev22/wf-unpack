@@ -224,7 +224,8 @@ impl Material {
     /// The absolute path of a `TX:<slot>` texture.
     pub fn texture(&self, slot: &str) -> Option<String> {
         let (v, owner) = self.props.get(&format!("TX:{slot}"))?;
-        (!v.is_empty()).then(|| resolve_path(folder(owner), v))
+        // `""` clears a slot an ancestor set
+        (!v.trim_matches('"').is_empty()).then(|| resolve_path(folder(owner), v))
     }
 
     pub fn color(&self, key: &str) -> Option<[f32; 4]> {
@@ -1476,6 +1477,11 @@ mod plan_tests {
                 .map(|(k, v)| (k.to_string(), (v.to_string(), "/Lotus/W/Mat".to_string())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_quoted_empty_texture_is_no_texture() {
+        assert_eq!(material(&[("TX:UvOnePackMap", "\"\"")]).texture("UvOnePackMap"), None);
     }
 
     #[test]

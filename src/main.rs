@@ -116,6 +116,9 @@ enum Command {
         /// use them as masks
         #[arg(long)]
         vertex_colors: bool,
+        /// Shrink baked textures to at most this many texels wide (bulk exports)
+        #[arg(long)]
+        max_texture: Option<u32>,
         #[arg(long, default_value = DEFAULT_GAME_DIR)]
         game: PathBuf,
     },
@@ -561,9 +564,11 @@ fn main() -> Result<()> {
             materials,
             entity,
             vertex_colors,
+            max_texture,
             game,
         } => {
             gltf::RAW_VERTEX_COLORS.store(vertex_colors, std::sync::atomic::Ordering::Relaxed);
+            MAX_TEXTURE.store(max_texture.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
             model_cmd(
             &expand_home(&game),
             &path,
@@ -952,6 +957,9 @@ fn describe(s: &Source) -> String {
     }
 }
 
+/// `model --max-texture`: the widest baked texture.
+static MAX_TEXTURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// Resolves each mesh's material through Packages.bin and bakes its textures into `out`.
 fn auto_materials(
     game: &Path,
@@ -986,7 +994,7 @@ fn auto_materials(
     let mut done: HashMap<&str, gltf::Material> = HashMap::new();
     let mut result = Vec::new();
     for i in 0..meshes {
-        let (Some(name), Some(path)) = (names.get(i).filter(|n| !n.is_empty()), resolved.get(i)) else {
+        let (Some(name), Some(path)) = (names.get(i).filter(|n| !n.trim_matches('"').is_empty()), resolved.get(i)) else {
             result.push(gltf::Material::named("material"));
             continue;
         };
@@ -1011,7 +1019,7 @@ fn auto_materials(
             }
         };
         eprintln!("material {}: {}", plan.name, describe_plan(&plan));
-        let mut baked = baker.bake(&plan)?;
+        let mut baked = baker.bake_max(&plan, MAX_TEXTURE.load(std::sync::atomic::Ordering::Relaxed))?;
         // Vertex AO follows this model's geometry: its metallic-roughness file is per model
         let ao_model = plan.vertex_ao && plan.layers.is_none();
         if ao_model {
@@ -1074,7 +1082,7 @@ fn auto_materials(
         if plan.layers.is_some() {
             // Layered materials blend tileable layers by vertex colour: bake the blend over UV1
             let triangles = pbr::layer_triangles(geometry, |mesh| resolved.get(mesh) == Some(path));
-            match baker.bake_layers(&plan, &triangles, 4096)? {
+            match baker.bake_layers(&plan, &triangles, MAX_TEXTURE.load(std::sync::atomic::Ordering::Relaxed).min(4096))? {
                 Some(b) => {
                     let stem = &stems[path.as_str()];
                     mat.images.retain(|(s, _)| *s == gltf::Slot::Emissive);
