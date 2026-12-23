@@ -424,6 +424,15 @@ pub struct CharEmission {
     pub mask: Option<(f32, f32)>,
 }
 
+/// EffectsPBRFillDeferred's albedo multiplier (permutation 20001): 2 lerp(lerp(0.5, tint, switch),
+/// secondary, w).
+pub fn effects_tint(tint: [f32; 4], switch: f32, secondary: [f32; 4], w: f32) -> [f32; 3] {
+    std::array::from_fn(|k| {
+        let t = 0.5 + (tint[k] - 0.5) * switch;
+        2.0 * (t + (secondary[k] - t) * w)
+    })
+}
+
 impl Plan {
     /// Picks textures from a resolved material; `exists` says whether a texture path is in H.Texture.
     pub fn new(m: &Material, exists: impl Fn(&str) -> bool) -> Plan {
@@ -438,8 +447,11 @@ impl Plan {
         // SnowFillDeferred (permutations 405, 2405) always samples TX:PackMap (t0): R metal, G grey
         // albedo, B roughness, like the other pack maps; TX:PackMap1 (the snow layer) is never read
         let snow = family("/SnowFillDeferred.hlsl");
+        // EffectsPBRFillDeferred (permutations 20001, 10000401): the same pack map and TX:NormalMap
+        // at UV0 x PS:UvScale.xy, TX:DiffuseMap instead of pack G when USE_DIFFUSE_MAP=1
+        let effects = family("/EffectsPBRFillDeferred.hlsl");
         // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
-        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP") || snow)
+        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP") || snow || effects)
             .then(|| tex("PackMap"))
             .flatten()
             // ParallaxWindowDeferred (permutation 133): TX:GlassPackMap is a pack map with the
@@ -455,7 +467,7 @@ impl Plan {
         // PBRFillDeferred without a pack map (permutation 11) samples only TX:DiffuseMap (t4) as
         // the albedo, whatever DIFFUSE_MAP says
         let plain_pbr = packmap.is_none() && m.get("PACKMAP").is_none_or(|v| v == "NONE") && family("/PBRFillDeferred.hlsl");
-        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr)
+        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr || (effects && m.flag("USE_DIFFUSE_MAP")))
             .then(|| tex("DiffuseMap"))
             .flatten()
             .map(Source::Rgb)
@@ -485,7 +497,8 @@ impl Plan {
             || m.flag("NORMAL_MAP")
             || (char_layers && m.get("NORMALS").is_none())
             // SnowFillDeferred: TX:NormalMap (t1) at the pack map's UV
-            || snow)
+            || snow
+            || effects)
         .then(|| tex("NormalMap"))
         .flatten()
         .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
@@ -741,7 +754,7 @@ impl Plan {
         // Pack and normal maps at UV0 x PS:UvScale.xy: SnowFillDeferred (permutation 405, + time
         // PS:UvPan) and PBRFillDeferred UV_TILE=1 (suffix bit 0x04, after adding VS:UvOffset)
         let scale = m.color("PS:UvScale").map(|c| [c[0], c[1]]);
-        let uv_transform = if snow {
+        let uv_transform = if snow || effects {
             scale.map(|s| (s, [0.0; 2]))
         } else if family("/PBRFillDeferred.hlsl") && m.flag("UV_TILE") && blend.is_none() && tint.is_none() {
             let o = m.color("VS:UvOffset").unwrap_or([0.0; 4]);
@@ -754,9 +767,16 @@ impl Plan {
         // phase (2405) or a vertex value (405); taken at its mean, 0.5
         let albedo_scale = match (snow, m.color("PS:DiffuseColor"), m.color("PS:DiffuseColorTwo")) {
             (true, Some(a), Some(b)) => std::array::from_fn(|k| (a[k] + b[k]) / 2.0),
+            // EffectsPBRFill, seen head-on: 2 lerp(lerp(0.5, TintColor, TintSwitches.x),
+            // SecondaryTintColor, SecondaryTintColor.a SecondaryTintSwitches.x)
+            _ if effects && m.get("DETAILING").is_none_or(|d| d == "NONE") => {
+                let c = |k: &str, d: [f32; 4]| m.color(k).unwrap_or(d);
+                let (t, ts, sec, ss) = (c("PS:TintColor", [0.5; 4]), c("PS:TintSwitches", [1.0; 4]), c("PS:SecondaryTintColor", [0.0; 4]), c("PS:SecondaryTintSwitches", [0.0; 4]));
+                effects_tint(t, ts[0], sec, sec[3] * ss[0])
+            }
             _ => [1.0; 3],
         };
-        if snow {
+        if snow || effects {
             unsupported.retain(|u| !u.starts_with("environment layers"));
         }
         Plan {
@@ -998,6 +1018,10 @@ mod plan_tests {
         let plan = Plan::new(&m, |_| true);
         assert_eq!(plan.albedo, Source::Rgb("/Lotus/W/D.png".into()));
         assert_eq!(plan.uv_transform, Some(([2.0, 2.0], [1.0, 0.0])));
+        // Untinted (0.5) gives 1; a full secondary colour replaces the tint
+        assert_eq!(effects_tint([0.5; 4], 1.0, [0.0; 4], 0.0), [1.0; 3]);
+        assert_eq!(effects_tint([1.0, 0.0, 0.0, 1.0], 1.0, [0.25; 4], 1.0), [0.5; 3]);
+        assert_eq!(effects_tint([1.0, 0.0, 0.0, 1.0], 0.0, [0.25; 4], 0.0), [1.0; 3]);
     }
 
     #[test]
