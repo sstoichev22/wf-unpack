@@ -38,6 +38,8 @@ pub struct Material {
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
     pub layered: bool,
+    /// The game material's path, written as the material's `extras.path` when known.
+    pub path: Option<String>,
 }
 
 impl Material {
@@ -53,6 +55,7 @@ impl Material {
             alpha_mask: false,
             vertex_tints: None,
             layered: false,
+            path: None,
         }
     }
 }
@@ -227,6 +230,9 @@ pub fn write_animated(
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
+        if let Some(p) = &m.path {
+            mat["extras"] = json!({"path": p});
+        }
         if m.alpha_mask {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(0.5);
@@ -473,6 +479,9 @@ impl LevelWriter {
             "roughnessFactor": m.roughness_factor,
         });
         let mut mat = json!({"name": m.name});
+        if let Some(p) = &m.path {
+            mat["extras"] = json!({"path": p});
+        }
         if m.alpha_mask {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(0.5);

@@ -995,6 +995,7 @@ fn auto_materials(
             continue;
         }
         let mut mat = gltf::Material::named(short(name));
+        mat.path = Some(path.clone());
         let plan = match baker.plan(model_path, name).map(|mut p| {
             if let Some(o) = palette {
                 p.apply_palette(o);
