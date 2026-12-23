@@ -1132,6 +1132,9 @@ fn auto_materials(
                 None => eprintln!("material {}: no UV1 area; {what} not baked", plan.name),
             }
         }
+        if !mat.layered && plan.fx.is_none() {
+            mat.uv_transform = plan.uv_transform;
+        }
         done.insert(path, mat.clone());
         result.push(mat);
     }

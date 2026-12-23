@@ -38,6 +38,8 @@ pub struct Material {
     pub alpha_mask: bool,
     /// alphaMode BLEND (double-sided): effect surfaces whose base colour alpha is coverage.
     pub alpha_blend: bool,
+    /// KHR_texture_transform (scale, offset) on every UV0 texture: tiling the bake left out.
+    pub uv_transform: Option<([f32; 2], [f32; 2])>,
     /// Tint-stack materials: the per-vertex tints, written as COLOR_0.
     pub vertex_tints: Option<crate::material::VertexTints>,
     /// Base colour, metallic-roughness and normal images are baked over TEXCOORD_1 (LAYERS=X3).
@@ -60,6 +62,7 @@ impl Material {
             emissive_strength: 1.0,
             alpha_mask: false,
             alpha_blend: false,
+            uv_transform: None,
             vertex_tints: None,
             layered: false,
             uv1_emissive: false,
@@ -231,6 +234,7 @@ pub fn write_animated(
     };
     let mut gl_materials = Vec::new();
     let mut uses_emissive_strength = false;
+    let mut uses_texture_transform = false;
     for m in materials {
         let mut pbr = json!({
             "baseColorFactor": m.base_color_factor,
@@ -254,6 +258,9 @@ pub fn write_animated(
             let mut tex = json!({"index": image_index(file)});
             if m.layered && (m.uv1_emissive || !matches!(slot, Slot::Emissive)) {
                 tex["texCoord"] = json!(1);
+            } else if let Some((scale, offset)) = m.uv_transform {
+                tex["extensions"] = json!({"KHR_texture_transform": {"scale": scale, "offset": offset}});
+                uses_texture_transform = true;
             }
             match slot {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
@@ -394,8 +401,12 @@ pub fn write_animated(
     });
     if !gl_materials.is_empty() {
         doc["materials"] = json!(gl_materials);
-        if uses_emissive_strength {
-            doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+        let used: Vec<&str> = [(uses_emissive_strength, "KHR_materials_emissive_strength"), (uses_texture_transform, "KHR_texture_transform")]
+            .into_iter()
+            .filter_map(|(on, e)| on.then_some(e))
+            .collect();
+        if !used.is_empty() {
+            doc["extensionsUsed"] = json!(used);
         }
     }
     if !skins.is_empty() {
@@ -441,6 +452,7 @@ pub struct LevelWriter {
     lights: Vec<Value>,
     scene_extras: Option<Value>,
     uses_emissive_strength: bool,
+    uses_texture_transform: bool,
 }
 
 impl LevelWriter {
@@ -508,6 +520,9 @@ impl LevelWriter {
             let mut tex = json!({"index": self.image_index(file)});
             if m.layered && (m.uv1_emissive || !matches!(slot, Slot::Emissive)) {
                 tex["texCoord"] = json!(1);
+            } else if let Some((scale, offset)) = m.uv_transform {
+                tex["extensions"] = json!({"KHR_texture_transform": {"scale": scale, "offset": offset}});
+                self.uses_texture_transform = true;
             }
             match slot {
                 Slot::BaseColor => pbr["baseColorTexture"] = tex,
@@ -702,6 +717,9 @@ impl LevelWriter {
         }
         if self.uses_emissive_strength {
             used.push("KHR_materials_emissive_strength");
+        }
+        if self.uses_texture_transform {
+            used.push("KHR_texture_transform");
         }
         if !used.is_empty() {
             doc["extensionsUsed"] = json!(used);

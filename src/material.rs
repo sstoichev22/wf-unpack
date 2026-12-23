@@ -397,6 +397,10 @@ pub struct Plan {
     pub pbr_detail: Option<PbrDetail>,
     /// CharacterFillDeferred emission (its red channel always, Lo/Hi always; see [`CharEmission`]).
     pub char_emission: Option<CharEmission>,
+    /// UV0 tiling (scale, offset) of the maps the plain bake reads, for KHR_texture_transform.
+    pub uv_transform: Option<([f32; 2], [f32; 2])>,
+    /// Linear multiplier on the albedo texture (glTF base colour factor).
+    pub albedo_scale: [f32; 3],
 }
 
 /// EyeFillDeferred `EYE_TINT`: the iris (a disc of `PS:IrisRadius` around UV 0.5) is tinted by
@@ -430,8 +434,12 @@ impl Plan {
         }
         let tex = |slot: &str| m.texture(slot).filter(|t| exists(t));
         let mut unsupported = Vec::new();
+        let family = |f: &str| m.props.iter().any(|(k, (v, _))| k.starts_with("Shader") && v.ends_with(f));
+        // SnowFillDeferred (permutations 405, 2405) always samples TX:PackMap (t0): R metal, G grey
+        // albedo, B roughness, like the other pack maps; TX:PackMap1 (the snow layer) is never read
+        let snow = family("/SnowFillDeferred.hlsl");
         // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
-        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP"))
+        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP") || snow)
             .then(|| tex("PackMap"))
             .flatten()
             // ParallaxWindowDeferred (permutation 133): TX:GlassPackMap is a pack map with the
@@ -444,8 +452,10 @@ impl Plan {
         // mask quadrants for TINT_MASK_PACK_MAP. Separate maps win where enabled.
         let specular_workflow = !m.flag("SPECULARMAP_IS_METALMAP");
         let from_pack = |c: usize| packmap.clone().map(|p| Source::Channel(p, c));
-        let mut albedo = m
-            .flag("DIFFUSE_MAP")
+        // PBRFillDeferred without a pack map (permutation 11) samples only TX:DiffuseMap (t4) as
+        // the albedo, whatever DIFFUSE_MAP says
+        let plain_pbr = packmap.is_none() && m.get("PACKMAP").is_none_or(|v| v == "NONE") && family("/PBRFillDeferred.hlsl");
+        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr)
             .then(|| tex("DiffuseMap"))
             .flatten()
             .map(Source::Rgb)
@@ -473,7 +483,9 @@ impl Plan {
         // CharacterPBRDetail (X4) shaders always sample TX:NormalMap; they carry no NORMALS key
         let mut normal = (m.get("NORMALS") == Some("NORMAL_MAP")
             || m.flag("NORMAL_MAP")
-            || (char_layers && m.get("NORMALS").is_none()))
+            || (char_layers && m.get("NORMALS").is_none())
+            // SnowFillDeferred: TX:NormalMap (t1) at the pack map's UV
+            || snow)
         .then(|| tex("NormalMap"))
         .flatten()
         .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
@@ -726,7 +738,30 @@ impl Plan {
         if rock.is_some() || fx.is_some() {
             unsupported.retain(|u| !u.starts_with("environment layers"));
         }
+        // Pack and normal maps at UV0 x PS:UvScale.xy: SnowFillDeferred (permutation 405, + time
+        // PS:UvPan) and PBRFillDeferred UV_TILE=1 (suffix bit 0x04, after adding VS:UvOffset)
+        let scale = m.color("PS:UvScale").map(|c| [c[0], c[1]]);
+        let uv_transform = if snow {
+            scale.map(|s| (s, [0.0; 2]))
+        } else if family("/PBRFillDeferred.hlsl") && m.flag("UV_TILE") && blend.is_none() && tint.is_none() {
+            let o = m.color("VS:UvOffset").unwrap_or([0.0; 4]);
+            scale.map(|s| (s, [o[0] * s[0], o[1] * s[1]]))
+        } else {
+            None
+        }
+        .filter(|(s, o)| *s != [1.0; 2] || *o != [0.0; 2]);
+        // SnowFillDeferred: albedo = pack G x lerp(DiffuseColor, DiffuseColorTwo, w), w the flow
+        // phase (2405) or a vertex value (405); taken at its mean, 0.5
+        let albedo_scale = match (snow, m.color("PS:DiffuseColor"), m.color("PS:DiffuseColorTwo")) {
+            (true, Some(a), Some(b)) => std::array::from_fn(|k| (a[k] + b[k]) / 2.0),
+            _ => [1.0; 3],
+        };
+        if snow {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
         Plan {
+            uv_transform,
+            albedo_scale,
             arch,
             blend,
             rock,
@@ -934,6 +969,35 @@ mod plan_tests {
                 .map(|(k, v)| (k.to_string(), (v.to_string(), "/Lotus/W/Mat".to_string())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn snow_and_plain_pbr_fill() {
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/SnowFillDeferred.hlsl"),
+            ("TX:PackMap", "P"),
+            ("TX:NormalMap", "N.png"),
+            ("PS:UvScale", "{5,4,1,1}"),
+            ("PS:DiffuseColor", "{0.2,0.4,0.6,0}"),
+            ("PS:DiffuseColorTwo", "{0.4,0.4,0.2,0}"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.albedo, Source::Channel("/Lotus/W/P".into(), 1));
+        assert_eq!(plan.normal.as_deref(), Some("/Lotus/W/N.png"));
+        assert_eq!(plan.uv_transform, Some(([5.0, 4.0], [0.0, 0.0])));
+        assert!((plan.albedo_scale[0] - 0.3).abs() < 1e-6 && (plan.albedo_scale[2] - 0.4).abs() < 1e-6);
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/PBRFillDeferred.hlsl"),
+            ("PACKMAP", "NONE"),
+            ("DIFFUSE_MAP", "0"),
+            ("TX:DiffuseMap", "D.png"),
+            ("UV_TILE", "1"),
+            ("PS:UvScale", "{2,2,1,1}"),
+            ("VS:UvOffset", "{0.5,0,0,0}"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.albedo, Source::Rgb("/Lotus/W/D.png".into()));
+        assert_eq!(plan.uv_transform, Some(([2.0, 2.0], [1.0, 0.0])));
     }
 
     #[test]

@@ -756,7 +756,8 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages) -> Result<Baked> {
                     out.put(x, y, [c[0], c[1], c[2], alpha]);
                 }
             }
-            (Some(out), [1.0; 4])
+            let k = plan.albedo_scale;
+            (Some(out), [k[0], k[1], k[2], 1.0])
         }
     };
 
@@ -1211,6 +1212,8 @@ mod tests {
             blend: None,
             rock: None,
             fx: None,
+            uv_transform: None,
+            albedo_scale: [1.0; 3],
             hair_details: None,
             eye_tint: None,
             vertex_tints: None,
