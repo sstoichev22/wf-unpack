@@ -257,6 +257,8 @@ pub struct Plan {
     pub layers: Option<Layers>,
     /// ArchitecturalFillDeferred vertex tint stacks, baked over UV1 (see [`crate::envbake`]).
     pub arch: Option<crate::envbake::Arch>,
+    /// PBRFillDeferred two-layer pack-map blends, baked over UV1.
+    pub blend: Option<crate::envbake::Blend>,
 }
 
 impl Plan {
@@ -507,8 +509,13 @@ impl Plan {
         if arch.is_some() {
             unsupported.retain(|u| !u.starts_with("environment layers"));
         }
+        let blend = crate::envbake::Blend::from_material(m);
+        if blend.is_some() {
+            unsupported.retain(|u| !u.ends_with("(blend part)"));
+        }
         Plan {
             arch,
+            blend,
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             vertex_tints,
             layers,

@@ -764,6 +764,7 @@ mod tests {
             unsupported: Vec::new(),
             hair_tint: None,
             arch: None,
+            blend: None,
             vertex_tints: None,
             layers: None,
         };

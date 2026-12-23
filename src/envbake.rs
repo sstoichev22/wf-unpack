@@ -8,8 +8,19 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::material::Material;
-use crate::pbr::{linear_to_srgb, metal_from_specular, srgb_u8_to_linear, Image, LayerVertex};
+use crate::pbr::{linear_to_srgb, metal_from_specular, srgb_u8_to_linear, Image};
 use crate::texture::TexturePackages;
+
+/// One corner of a triangle to bake: both UV sets, the vertex colour the shaders decode
+/// ([`crate::model::Vertex::color`]) and the world-up (Y) components of its tangent, bitangent and
+/// normal, for blends biased towards upward faces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EnvVertex {
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub color: [u8; 4],
+    pub up: [f32; 3],
+}
 
 /// ArchitecturalFillDeferred with DETAILING=VERTEX_TINT_STACK, read from its compiled shaders
 /// (pixel permutation 799C01 = VERTEX_TINT_STACK | DETAIL_MAP | TRIM_SHEET | AUX_HEIGHT_BLEND |
@@ -158,7 +169,7 @@ fn to_u8(v: f32) -> u8 {
 /// Bakes an [`Arch`] material over UV1 from the triangles that use it. None when they cover no
 /// UV1 area. Leaves out the lightmap, the per-object random UV offsets and the distance fades
 /// (the textures are what a close camera sees).
-pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[LayerVertex; 3]]) -> Result<Option<EnvBake>> {
+pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[EnvVertex; 3]]) -> Result<Option<EnvBake>> {
     let mut cache: HashMap<String, Rc<Image>> = HashMap::new();
     let load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
         let Some(p) = p else { return Ok(None) };
@@ -192,40 +203,15 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[LayerVe
     .fold(256.0f32, f32::max)
     .min(4096.0) as u32;
     let size = size.next_power_of_two().min(4096);
-    let n = size as usize * size as usize;
-    // Per texel: linear base colour, metal, roughness, normal xy, emission
-    let mut texels = vec![[0.0f32; 8]; n];
-    let mut covered = vec![false; n];
-    let nrm = |i: &Option<Rc<Image>>, u: f32, v: f32| i.as_ref().map(|i| {
-        let s = sample(i, u, v);
-        [s[0] * 2.0 - 1.0, -(s[1] * 2.0 - 1.0)]
-    });
     let [ac, ab, ast, ans, adn] = a.aux_params;
-    for t in triangles {
-        // Vertex attributes, interpolated like the rasteriser does: uv0, uv1, tint, rough/spec/detail
-        // multipliers, trim, aux weight, vertex AO
-        let attrs = t.map(|v| {
-            let (tint, m, trim) = arch_vertex(a, v.color[2]);
-            [v.uv0[0], v.uv0[1], v.uv1[0], v.uv1[1], tint[0], tint[1], tint[2], m[0], m[1], m[2], f32::from(u8::from(trim)),
-             f32::from(v.color[0]) / 255.0, f32::from(v.color[1]) / 255.0]
-        });
-        let p = t.map(|v| [v.uv1[0] * size as f32, v.uv1[1] * size as f32]);
-        let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
-        if d.abs() < 1e-12 {
-            continue;
-        }
-        let lo = |k: usize| p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).floor().max(0.0) as u32;
-        let hi = |k: usize| (p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).ceil().max(0.0) as u32).min(size);
-        for y in lo(1)..hi(1) {
-            for x in lo(0)..hi(0) {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let b1 = ((fx - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (fy - p[0][1])) / d;
-                let b2 = ((p[1][0] - p[0][0]) * (fy - p[0][1]) - (fx - p[0][0]) * (p[1][1] - p[0][1])) / d;
-                let b0 = 1.0 - b1 - b2;
-                if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
-                    continue;
-                }
-                let v: [f32; 13] = std::array::from_fn(|k| b0 * attrs[0][k] + b1 * attrs[1][k] + b2 * attrs[2][k]);
+    // Vertex attributes, interpolated like the rasteriser does: uv0, uv1, tint, rough/spec/detail
+    // multipliers, trim, aux weight, vertex AO
+    let attrs = |v: &EnvVertex| {
+        let (tint, m, trim) = arch_vertex(a, v.color[2]);
+        [v.uv0[0], v.uv0[1], v.uv1[0], v.uv1[1], tint[0], tint[1], tint[2], m[0], m[1], m[2], f32::from(u8::from(trim)),
+         f32::from(v.color[0]) / 255.0, f32::from(v.color[1]) / 255.0]
+    };
+    let texels = raster(triangles, size, attrs, |v: &[f32; 13]| {
                 let (u0, v0, u1, v1) = (v[0], v[1], v[2], v[3]);
                 let trim = v[10] >= 0.5;
                 let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
@@ -270,13 +256,55 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[LayerVe
                 } else {
                     0.0
                 };
+                [base[0], base[1], base[2], metal, rough, nn[0], nn[1], e]
+    });
+    Ok(Some(finish(&texels, size, a.emissive)))
+}
+
+/// A normal map's xy at a wrapping UV, green flipped to glTF's convention.
+fn nrm(i: &Option<Rc<Image>>, u: f32, v: f32) -> Option<[f32; 2]> {
+    i.as_ref().map(|i| {
+        let s = sample(i, u, v);
+        [s[0] * 2.0 - 1.0, -(s[1] * 2.0 - 1.0)]
+    })
+}
+
+/// Rasterises the triangles over UV1 into a size x size grid; `shade` turns the barycentric mix of
+/// the vertices' `attrs` into one texel (linear base colour, metal, roughness, normal xy, emission).
+/// Islands are then grown a few texels so filtering at their edges does not pick up the background.
+fn raster<const N: usize>(
+    triangles: &[[EnvVertex; 3]],
+    size: u32,
+    attrs: impl Fn(&EnvVertex) -> [f32; N],
+    mut shade: impl FnMut(&[f32; N]) -> [f32; 8],
+) -> Vec<[f32; 8]> {
+    let n = size as usize * size as usize;
+    let mut texels = vec![[0.0f32; 8]; n];
+    let mut covered = vec![false; n];
+    for t in triangles {
+        let at = t.each_ref().map(&attrs);
+        let p = t.map(|v| [v.uv1[0] * size as f32, v.uv1[1] * size as f32]);
+        let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        let lo = |k: usize| p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).floor().max(0.0) as u32;
+        let hi = |k: usize| (p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).ceil().max(0.0) as u32).min(size);
+        for y in lo(1)..hi(1) {
+            for x in lo(0)..hi(0) {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let b1 = ((fx - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (fy - p[0][1])) / d;
+                let b2 = ((p[1][0] - p[0][0]) * (fy - p[0][1]) - (fx - p[0][0]) * (p[1][1] - p[0][1])) / d;
+                let b0 = 1.0 - b1 - b2;
+                if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
+                    continue;
+                }
+                let v: [f32; N] = std::array::from_fn(|k| b0 * at[0][k] + b1 * at[1][k] + b2 * at[2][k]);
                 let i = y as usize * size as usize + x as usize;
-                texels[i] = [base[0], base[1], base[2], metal, rough, nn[0], nn[1], e];
-                covered[i] = true;
+                (texels[i], covered[i]) = (shade(&v), true);
             }
         }
     }
-    // Grow the islands a few texels so filtering at their edges does not pick up the background
     for _ in 0..4 {
         let was = covered.clone();
         let s = size as usize;
@@ -288,7 +316,12 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[LayerVe
             }
         }
     }
-    let emits = a.emissive.iter().any(|&c| c > 0.0) && texels.iter().any(|t| t[7] > 0.0);
+    texels
+}
+
+/// Encodes raster texels as glTF images; the emissive image only when something emits.
+fn finish(texels: &[[f32; 8]], size: u32, emissive: [f32; 3]) -> EnvBake {
+    let emits = emissive.iter().any(|&c| c > 0.0) && texels.iter().any(|t| t[7] > 0.0);
     let mut out = (Image::new(size, size), Image::new(size, size), Image::new(size, size), Image::new(size, size));
     for (i, t) in texels.iter().enumerate() {
         let o = i * 4..i * 4 + 4;
@@ -298,10 +331,187 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[LayerVe
         let (nx, ny) = (t[5] / len, t[6] / len);
         let z = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
         out.2.rgba[o.clone()].copy_from_slice(&[to_u8(nx * 0.5 + 0.5), to_u8(ny * 0.5 + 0.5), to_u8(z * 0.5 + 0.5), 255]);
-        let e = a.emissive.map(|c| to_u8(linear_to_srgb(c * t[7])));
+        let e = emissive.map(|c| to_u8(linear_to_srgb(c * t[7])));
         out.3.rgba[o].copy_from_slice(&[e[0], e[1], e[2], 255]);
     }
-    Ok(Some(EnvBake { base_color: out.0, metallic_roughness: out.1, normal: out.2, emissive: emits.then_some(out.3) }))
+    EnvBake { base_color: out.0, metallic_roughness: out.1, normal: out.2, emissive: emits.then_some(out.3) }
+}
+
+/// How a [`Blend`] tints its two layers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlendTint {
+    /// TINT_MASK_PACK_MAP_BLEND: each pack map's alpha quadrants mask four colours over a 0.5 base,
+    /// PS:TintColor0-3 for PackMap and PS:TintColorBlend0-3 for PackMap1.
+    Quadrants([[[f32; 3]; 4]; 2]),
+    /// TINT_COLOR_BLEND: PS:TintColor over PackMap, PS:TintColorBlend over PackMap1.
+    Colour([[f32; 3]; 2]),
+}
+
+/// PBRFillDeferred with PACKMAP=PACK_MAP_BLEND: two pack-map layers (PackMap, PackMap1 with
+/// NormalMap, NormalMap1) mixed per vertex, read from pixel permutations 1024AC0001
+/// (TINT_MASK_PACK_MAP_BLEND + HEIGHT_MAP_BLENDING), 1020AC0001 (no height blend), 10244C0001
+/// (TINT_COLOR_BLEND), 1024AC0009 (UP_BLEND_BIAS), 12204C0111 (DIFFUSE_MAP: the DiffuseMap colour
+/// replaces PackMap's grey) and 10394C0815 (RED_HEIGHT_OPACITY: the height blend scaled by
+/// PS:HeightBlendStrength).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blend {
+    pub pack: [Option<String>; 2],
+    pub normal: [Option<String>; 2],
+    /// TX:DiffuseMap when DIFFUSE_MAP=1: the first layer's albedo instead of PackMap's grey.
+    pub diffuse: Option<String>,
+    /// TX:HeightMap when HEIGHT_BLENDING is HEIGHT_MAP_BLENDING or RED_HEIGHT_OPACITY, with how
+    /// much of the height blend is used (PS:HeightBlendStrength for the latter, else 1).
+    pub height: Option<String>,
+    pub height_strength: f32,
+    /// PS:BlendingConstant, PS:BlendingBase.
+    pub blending: [f32; 2],
+    pub tint: BlendTint,
+    /// PS:UpBlend (bias, power, strength, normal strength) when UP_BLEND_BIAS=1.
+    pub up: Option<[f32; 4]>,
+    /// VS:UvOffset and PS:UvScale when UV_TILE=1 (permutation suffix bit 0x04: the vertex shader
+    /// adds the offset to UV0, the pixel shader scales it by .xy for the first layer and .zw for
+    /// the blend layer).
+    pub uv_offset: [f32; 2],
+    pub uv_scale: [f32; 4],
+    pub metal_map: bool,
+}
+
+impl Blend {
+    pub fn from_material(m: &Material) -> Option<Blend> {
+        let family = m.props.iter().any(|(k, (v, _))| {
+            k.starts_with("Shader") && (v.ends_with("/PBRFillDeferred.hlsl") || v.ends_with("/OccludedPBRFillDeferred.hlsl"))
+        });
+        if !family || m.get("PACKMAP") != Some("PACK_MAP_BLEND") {
+            return None;
+        }
+        let rgb = |k: &str| m.color(&format!("PS:{k}")).map_or([0.5; 3], |c| [c[0], c[1], c[2]]);
+        let tint = match m.get("DETAILING")? {
+            "TINT_MASK_PACK_MAP_BLEND" => BlendTint::Quadrants([
+                std::array::from_fn(|i| rgb(&format!("TintColor{i}"))),
+                std::array::from_fn(|i| rgb(&format!("TintColorBlend{i}"))),
+            ]),
+            "TINT_COLOR_BLEND" => BlendTint::Colour([rgb("TintColor"), rgb("TintColorBlend")]),
+            _ => return None,
+        };
+        let offset = m.color("VS:UvOffset").filter(|_| m.flag("UV_TILE")).unwrap_or([0.0; 4]);
+        Some(Blend {
+            pack: [m.texture("PackMap"), m.texture("PackMap1")],
+            normal: [m.texture("NormalMap"), m.texture("NormalMap1")],
+            diffuse: m.texture("DiffuseMap").filter(|_| m.flag("DIFFUSE_MAP")),
+            height: m.texture("HeightMap").filter(|_| matches!(m.get("HEIGHT_BLENDING"), Some("HEIGHT_MAP_BLENDING" | "RED_HEIGHT_OPACITY"))),
+            height_strength: match m.get("HEIGHT_BLENDING") {
+                Some("RED_HEIGHT_OPACITY") => m.float("PS:HeightBlendStrength").unwrap_or(1.0).clamp(0.0, 1.0),
+                _ => 1.0,
+            },
+            blending: [m.float("PS:BlendingConstant").unwrap_or(0.5), m.float("PS:BlendingBase").unwrap_or(0.0)],
+            tint,
+            up: m.color("PS:UpBlend").filter(|_| m.flag("UP_BLEND_BIAS")),
+            uv_offset: [offset[0], offset[1]],
+            uv_scale: m.color("PS:UvScale").filter(|_| m.flag("UV_TILE")).unwrap_or([1.0; 4]),
+            metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
+        })
+    }
+}
+
+/// The blend layer's weight: with a height map `saturate(v + base - (h - v) / max(c, 0.01))`,
+/// without one the vertex value `v` itself.
+pub fn blend_weight(v: f32, h: Option<f32>, constant: f32, base: f32) -> f32 {
+    match h {
+        Some(h) => (v + base - (h - v) / constant.max(0.01)).clamp(0.0, 1.0),
+        None => v,
+    }
+}
+
+/// UP_BLEND_BIAS: raises the vertex value on faces whose (normal-mapped) normal points up:
+/// `saturate(pow(saturate(up + bias), power) * strength + v)`.
+pub fn up_bias(v: f32, up: f32, p: [f32; 4]) -> f32 {
+    ((up + p[0]).clamp(0.0, 1.0).powf(p[1].max(1e-5)) * p[2] + v).clamp(0.0, 1.0)
+}
+
+/// The doubled, length-clamped tint the shaders multiply the grey albedo by.
+fn doubled(t: [f32; 3]) -> [f32; 3] {
+    let v = t.map(|c| 2.0 * c + 1e-4);
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    v.map(|c| c / len * len.max(0.02))
+}
+
+/// Bakes a [`Blend`] material over UV1 (its UV0 tiles, UV1 is unique). The vertex value is
+/// bits 8-14 of |position.w| (`EnvVertex::color[2]`), as in the vertex shader's o1.z.
+pub fn bake_blend(b: &Blend, packages: &mut TexturePackages, triangles: &[[EnvVertex; 3]]) -> Result<Option<EnvBake>> {
+    let mut load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
+        p.as_ref().map(|p| Ok(Rc::new(Image::from_texture(&packages.load(p)?)?))).transpose()
+    };
+    let (p0, p1, n0, n1, hm, dm) =
+        (load(&b.pack[0])?, load(&b.pack[1])?, load(&b.normal[0])?, load(&b.normal[1])?, load(&b.height)?, load(&b.diffuse)?);
+    let area = |p: [[f32; 2]; 3]| ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs() / 2.0;
+    let a1: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv1))).sum();
+    let a0: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv0))).sum();
+    if a1 < 1e-6 {
+        return Ok(None);
+    }
+    let px = |i: &Option<Rc<Image>>| i.as_ref().map_or(0.0, |i| i.width.max(i.height) as f32);
+    let sc = b.uv_scale.iter().fold(1.0f32, |m, s| m.max(s.abs()));
+    let size = ([&p0, &p1, &n0, &n1, &dm].into_iter().map(px).fold(0.0, f32::max) * sc * (a0 / a1).sqrt()).clamp(256.0, 4096.0) as u32;
+    let size = size.next_power_of_two().min(4096);
+    let [c, base] = b.blending;
+    let attrs = |v: &EnvVertex| {
+        [v.uv0[0] + b.uv_offset[0], v.uv0[1] + b.uv_offset[1], f32::from(v.color[2]) / 255.0, v.up[0], v.up[1], v.up[2]]
+    };
+    let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
+    let texels = raster(triangles, size, attrs, |v: &[f32; 6]| {
+        let (u, w0) = ([v[0] * b.uv_scale[0], v[1] * b.uv_scale[1]], v[2]);
+        let ub = [v[0] * b.uv_scale[2], v[1] * b.uv_scale[3]];
+        let flat = [0.0, 0.0];
+        let na = nrm(&n0, u[0], u[1]).unwrap_or(flat);
+        let mut val = w0;
+        if let Some(p) = b.up {
+            let s = p[3].clamp(0.0, 1.0);
+            let (x, y) = (na[0] * s, na[1] * s);
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            let len = (v[3] * v[3] + v[4] * v[4] + v[5] * v[5]).sqrt().max(1e-6);
+            val = up_bias(val, (v[3] * x + v[4] * y + v[5] * z) / len, p);
+        }
+        let w = lerp(val, blend_weight(val, hm.as_ref().map(|i| sample(i, u[0], u[1])[1]), c, base), b.height_strength);
+        let s0 = p0.as_ref().map_or([0.04, 0.5, 0.5, 0.0], |i| sample(i, u[0], u[1]));
+        let s1 = p1.as_ref().map_or(s0, |i| sample(i, ub[0], ub[1]));
+        // Tint quadrants: the alpha of each quarter of the pack map at frac(uv) / 2 + offset
+        let quads = |i: &Option<Rc<Image>>, u: [f32; 2]| -> [f32; 4] {
+            let (fu, fv) = (u[0].rem_euclid(1.0) * 0.5, u[1].rem_euclid(1.0) * 0.5);
+            i.as_ref().map_or([0.0; 4], |i| std::array::from_fn(|q| sample(i, fu + 0.5 * (q % 2) as f32, fv + 0.5 * (q / 2) as f32)[3]))
+        };
+        let tint = match &b.tint {
+            BlendTint::Colour([t0, t1]) => {
+                let (a, bb) = (doubled(*t0), doubled(*t1));
+                std::array::from_fn(|k| lerp(a[k], bb[k], w))
+            }
+            BlendTint::Quadrants(colors) => {
+                let layer = |i: &Option<Rc<Image>>, cs: &[[f32; 3]; 4], u: [f32; 2]| {
+                    let m = quads(i, u);
+                    let mut t = [0.5f32; 3];
+                    for (q, col) in cs.iter().enumerate() {
+                        t = std::array::from_fn(|k| lerp(t[k], col[k], m[q]));
+                    }
+                    t.map(|c| 2.0 * c)
+                };
+                let (a, bb) = (layer(&p0, &colors[0], u), layer(&p1, &colors[1], ub));
+                let t: [f32; 3] = std::array::from_fn(|k| lerp(a[k], bb[k], w) + 1e-4);
+                let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                t.map(|c| c / len * len.max(0.02))
+            }
+        };
+        let lin = |g: f32| srgb_u8_to_linear(to_u8(g));
+        let first = dm.as_ref().map_or([lin(s0[1]); 3], |i| {
+            let d = sample(i, u[0], u[1]);
+            [lin(d[0]), lin(d[1]), lin(d[2])]
+        });
+        let albedo: [f32; 3] = std::array::from_fn(|k| lerp(first[k], lin(s1[1]), w));
+        let metal = lerp(s0[0], s1[0], w);
+        let metal = if b.metal_map { metal } else { metal_from_specular(metal) };
+        let rough = lerp(s0[2], s1[2], w);
+        let nb = nrm(&n1, ub[0], ub[1]).unwrap_or(flat);
+        [tint[0] * albedo[0], tint[1] * albedo[1], tint[2] * albedo[2], metal, rough, lerp(na[0], nb[0], w), lerp(na[1], nb[1], w), 0.0]
+    });
+    Ok(Some(finish(&texels, size, [0.0; 3])))
 }
 
 #[cfg(test)]
@@ -328,5 +538,18 @@ mod tests {
         // aux: vertex weight 0, height 1 -> base alone over the constant
         assert!((aux_weight(0.0, 1.0, 0.5, 0.1, 1.0) - 0.1).abs() < 1e-6);
         assert_eq!(aux_weight(0.0, 0.0, 0.5, 0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn blend_weight_follows_the_height_and_up_bias() {
+        // RockSnowDirectionalBlendA: BlendingConstant 0.2, BlendingBase 0.25
+        assert_eq!(blend_weight(0.3, None, 0.2, 0.25), 0.3);
+        assert!((blend_weight(0.3, Some(0.3), 0.2, 0.25) - 0.55).abs() < 1e-5);
+        assert!((blend_weight(0.3, Some(0.35), 0.2, 0.25) - 0.3).abs() < 1e-5);
+        assert_eq!(blend_weight(0.0, Some(1.0), 0.2, 0.25), 0.0);
+        assert_eq!(blend_weight(1.0, Some(0.0), 0.2, 0.25), 1.0);
+        // UpBlend {0,1,1,..}: a face pointing straight up takes the blend layer fully
+        assert_eq!(up_bias(0.0, 1.0, [0.0, 1.0, 1.0, 0.25]), 1.0);
+        assert_eq!(up_bias(0.2, -1.0, [0.0, 1.0, 1.0, 0.25]), 0.2);
     }
 }

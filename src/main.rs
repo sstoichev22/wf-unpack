@@ -1065,27 +1065,43 @@ fn auto_materials(
                 None => eprintln!("material {}: no UV1 area; first layer only", plan.name),
             }
         }
-        if let Some(arch) = &plan.arch {
-            // Vertex tint stacks mix UV0, UV1 and per-vertex layers: bake them over UV1 (unique on these meshes)
+        if plan.arch.is_some() || plan.blend.is_some() {
+            // Vertex tint stacks and pack-map blends mix UV0 and per-vertex data: bake them over UV1
+            // (unique on these meshes)
             let g = geometry;
             let corner = |i: u32| {
                 let i = i as usize;
-                pbr::LayerVertex {
+                let n = g.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                let t = g.tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                // Bitangent y of cross(n, t) * sign
+                let by = (n[2] * t[0] - n[0] * t[2]) * t[3];
+                wf_unpack::envbake::EnvVertex {
                     uv0: g.uv0.get(i).copied().unwrap_or_default(),
                     uv1: g.uv1.get(i).copied().unwrap_or_default(),
                     color: g.colors.get(i).copied().unwrap_or_default(),
+                    up: [t[1], by, n[1]],
                 }
             };
-            let triangles: Vec<[pbr::LayerVertex; 3]> = g
+            let triangles: Vec<[wf_unpack::envbake::EnvVertex; 3]> = g
                 .primitives
                 .iter()
                 .filter(|p| resolved.get(p.mesh) == Some(path))
                 .flat_map(|p| p.indices.as_chunks::<3>().0.iter().map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]))
                 .collect();
-            match wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)? {
+            let (baked, what) = match (&plan.arch, &plan.blend) {
+                (Some(arch), _) => (wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)?, "vertex tint stack"),
+                (_, Some(blend)) => (wf_unpack::envbake::bake_blend(blend, &mut baker.textures, &triangles)?, "pack map blend"),
+                _ => unreachable!(),
+            };
+            match baked {
                 Some(b) => {
                     let stem = &stems[path.as_str()];
-                    mat.images.clear();
+                    // Blends keep the UV0 emissive map the plain bake made; tint stacks bake their own
+                    if plan.arch.is_some() {
+                        mat.images.clear();
+                    } else {
+                        mat.images.retain(|(slot, _)| matches!(slot, gltf::Slot::Emissive));
+                    }
                     for (slot, suffix, img) in [
                         (gltf::Slot::BaseColor, "base", Some(&b.base_color)),
                         (gltf::Slot::MetallicRoughness, "metal_rough", Some(&b.metallic_roughness)),
@@ -1099,13 +1115,15 @@ fn auto_materials(
                         }
                     }
                     (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
-                    (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], plan.emissive_atten);
+                    if plan.arch.is_some() {
+                        (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], plan.emissive_atten);
+                    }
                     // The tint is in the bake; COLOR_0 would apply it twice
                     mat.vertex_tints = None;
-                    (mat.layered, mat.uv1_emissive) = (true, true);
-                    eprintln!("material {}: vertex tint stack baked over UV1", plan.name);
+                    (mat.layered, mat.uv1_emissive) = (true, plan.arch.is_some());
+                    eprintln!("material {}: {what} baked over UV1", plan.name);
                 }
-                None => eprintln!("material {}: no UV1 area; vertex tint stack not baked", plan.name),
+                None => eprintln!("material {}: no UV1 area; {what} not baked", plan.name),
             }
         }
         done.insert(path, mat.clone());
