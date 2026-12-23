@@ -765,6 +765,7 @@ mod tests {
             hair_tint: None,
             arch: None,
             blend: None,
+            rock: None,
             vertex_tints: None,
             layers: None,
         };

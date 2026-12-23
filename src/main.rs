@@ -1065,7 +1065,7 @@ fn auto_materials(
                 None => eprintln!("material {}: no UV1 area; first layer only", plan.name),
             }
         }
-        if plan.arch.is_some() || plan.blend.is_some() {
+        if plan.arch.is_some() || plan.blend.is_some() || plan.rock.is_some() {
             // Vertex tint stacks and pack-map blends mix UV0 and per-vertex data: bake them over UV1
             // (unique on these meshes)
             let g = geometry;
@@ -1091,7 +1091,10 @@ fn auto_materials(
             let (baked, what) = match (&plan.arch, &plan.blend) {
                 (Some(arch), _) => (wf_unpack::envbake::bake_arch(arch, &mut baker.textures, &triangles)?, "vertex tint stack"),
                 (_, Some(blend)) => (wf_unpack::envbake::bake_blend(blend, &mut baker.textures, &triangles)?, "pack map blend"),
-                _ => unreachable!(),
+                _ => match &plan.rock {
+                    Some(rock) => (wf_unpack::envbake::bake_rock(rock, &mut baker.textures, &triangles)?, "rock detail blend"),
+                    None => unreachable!(),
+                },
             };
             match baked {
                 Some(b) => {

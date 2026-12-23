@@ -259,6 +259,8 @@ pub struct Plan {
     pub arch: Option<crate::envbake::Arch>,
     /// PBRFillDeferred two-layer pack-map blends, baked over UV1.
     pub blend: Option<crate::envbake::Blend>,
+    /// RockFillDeferred detail/extra-layer blends, baked over UV1.
+    pub rock: Option<crate::envbake::Rock>,
 }
 
 impl Plan {
@@ -513,9 +515,14 @@ impl Plan {
         if blend.is_some() {
             unsupported.retain(|u| !u.ends_with("(blend part)"));
         }
+        let rock = crate::envbake::Rock::from_material(m);
+        if rock.is_some() {
+            unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
         Plan {
             arch,
             blend,
+            rock,
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
             vertex_tints,
             layers,

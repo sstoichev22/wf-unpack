@@ -514,6 +514,219 @@ pub fn bake_blend(b: &Blend, packages: &mut TexturePackages, triangles: &[[EnvVe
     Ok(Some(finish(&texels, size, [0.0; 3])))
 }
 
+/// RockFillDeferred's extra layer (EXTRA_LAYER): none, on faces pointing up, or in the shape map's
+/// creases (1 - ShapeMap red).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RockExtra {
+    None,
+    Up,
+    Crease,
+}
+
+/// RockFillDeferred, read from its pixel permutations 409 (no extra layer), C401 (CREASE_BLEND),
+/// 4401 (UP_BLEND), C409 (VERTEX_AO), C419 (SHAPE_MAP_UV_SCALE) and 80C401 (SHAPE_ALPHA=TINT_GRADIENT),
+/// and vertex permutation 0. Two detail layers (TX:DetailOne/TwoPackMapOne = colour + height,
+/// ...PackMapTwo = normal xy + roughness in alpha) at UV0 x PS:LayerUV01 blend by height and the
+/// vertex weight (byte 11); an extra layer (TX:BlendPackMapOne/Two at UV0 x PS:BlendUvScale) goes
+/// over them; TX:ShapeMap at UV0 adds AO (red), brightness (green), detail-blend bias (blue) and
+/// the tint gradient (alpha); TX:ShapeNormal is the base normal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rock {
+    /// Detail one and two (colour+height, normal+roughness), the extra layer's pair, shape map and normal.
+    pub detail: [[Option<String>; 2]; 2],
+    pub extra_maps: [Option<String>; 2],
+    pub shape: Option<String>,
+    pub shape_normal: Option<String>,
+    pub extra: RockExtra,
+    pub layer_uv: [f32; 4],
+    pub blend_uv: [f32; 2],
+    /// PS:ShapeUvScale when SHAPE_MAP_UV_SCALE=1, else 1.
+    pub shape_uv: [f32; 2],
+    /// PS:BaseStrength: shape normal, shape AO, shape brightness, brightness fade-in distance.
+    pub base_strength: [f32; 4],
+    pub detail_normal: [f32; 2],
+    /// PS:BlendShapeStrength, BlendVertexStrength, BlendStrengthA, BlendStrengthB.
+    pub blend_strength: [f32; 4],
+    /// PS:BlendingConstant, BlendingBase.
+    pub blending: [f32; 2],
+    /// PS:BlendParams: bias, power, strength, up-blend normal strength.
+    pub blend_params: [f32; 4],
+    /// PS:BlendShapeNormalStrength, BlendAoStrength, BlendHeight, BlendBaseStrength.
+    pub blend_shape: [f32; 4],
+    /// SHAPE_ALPHA=TINT_GRADIENT: PS:TintColor0-3 (alpha scales roughness) and how much of the
+    /// tint the extra layer takes (PS:TintGradientBlendedContribution) at PS:TintGradientUvScale.
+    pub gradient: Option<([[f32; 4]; 4], f32, [f32; 2])>,
+    pub vertex_ao: bool,
+    /// PS:SpecularColor: x is the metalness with SPECULARMAP_IS_METALMAP, else a specular colour.
+    pub specular: [f32; 3],
+    pub metal_map: bool,
+}
+
+impl Rock {
+    pub fn from_material(m: &Material) -> Option<Rock> {
+        let family = m.props.iter().any(|(k, (v, _))| k.starts_with("Shader") && v.ends_with("/RockFillDeferred.hlsl"));
+        // Untested permutations: UV1 details, asteroid fields, tri-planar mapping, segment bursts
+        if !family || m.flag("DETAILS_COORDS_UV1") || m.flag("ASTEROID_FIELD") || m.get("UV_TREATMEANT").is_some_and(|v| v != "NONE") {
+            return None;
+        }
+        let extra = match m.get("EXTRA_LAYER").unwrap_or("NONE") {
+            "NONE" => RockExtra::None,
+            "UP_BLEND" => RockExtra::Up,
+            "CREASE_BLEND" => RockExtra::Crease,
+            _ => return None,
+        };
+        let v4 = |k: &str, d: [f32; 4]| m.color(&format!("PS:{k}")).unwrap_or(d);
+        let v2 = |k: &str| { let v = v4(k, [1.0; 4]); [v[0], v[1]] };
+        let f = |k: &str, d: f32| m.float(&format!("PS:{k}")).unwrap_or(d);
+        let gradient = match m.get("SHAPE_ALPHA").unwrap_or("NONE") {
+            "NONE" => None,
+            "TINT_GRADIENT" => Some((
+                std::array::from_fn(|i| v4(&format!("TintColor{i}"), [0.5, 0.5, 0.5, 1.0])),
+                f("TintGradientBlendedContribution", 1.0),
+                v2("TintGradientUvScale"),
+            )),
+            _ => return None,
+        };
+        let spec = v4("SpecularColor", [0.04; 4]);
+        Some(Rock {
+            detail: [
+                [m.texture("DetailOnePackMapOne"), m.texture("DetailOnePackMapTwo")],
+                [m.texture("DetailTwoPackMapOne"), m.texture("DetailTwoPackMapTwo")],
+            ],
+            extra_maps: [m.texture("BlendPackMapOne"), m.texture("BlendPackMapTwo")],
+            shape: m.texture("ShapeMap"),
+            shape_normal: m.texture("ShapeNormal"),
+            extra,
+            layer_uv: v4("LayerUV01", [1.0; 4]),
+            blend_uv: v2("BlendUvScale"),
+            shape_uv: if m.flag("SHAPE_MAP_UV_SCALE") { v2("ShapeUvScale") } else { [1.0; 2] },
+            base_strength: v4("BaseStrength", [1.0, 0.5, 1.0, 15.0]),
+            detail_normal: [f("DetailNormalStrengthA", 1.0), f("DetailNormalStrengthB", 1.0)],
+            blend_strength: [f("BlendShapeStrength", 0.0), f("BlendVertexStrength", 1.0), f("BlendStrengthA", 1.0), f("BlendStrengthB", 1.0)],
+            blending: [f("BlendingConstant", 0.5), f("BlendingBase", 0.0)],
+            blend_params: v4("BlendParams", [0.0, 1.0, 1.0, 1.0]),
+            blend_shape: [f("BlendShapeNormalStrength", 0.0), f("BlendAoStrength", 1.0), f("BlendHeight", 1.0), f("BlendBaseStrength", 0.0)],
+            gradient,
+            vertex_ao: m.flag("VERTEX_AO"),
+            specular: [spec[0], spec[1], spec[2]],
+            metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
+        })
+    }
+}
+
+/// The extra layer's weight from its base value `e` (up-facing or crease, plus the vertex value)
+/// and its height map: `saturate(pow(saturate(e + bias - BlendHeight (h - e)), power) * strength)`.
+pub fn rock_extra_weight(e: f32, h: f32, params: [f32; 4], blend_height: f32) -> f32 {
+    ((e + params[0] - blend_height * (h - e)).clamp(0.0, 1.0).powf(params[1].max(1e-5)) * params[2]).clamp(0.0, 1.0)
+}
+
+/// The tint gradient's colour at `g` (ShapeMap alpha): from grey through TintColor0-3, a quarter each.
+pub fn rock_gradient(colors: &[[f32; 4]; 4], g: f32) -> [f32; 4] {
+    let mut t = [0.5, 0.5, 0.5, 1.0];
+    for (i, c) in colors.iter().enumerate() {
+        let w = (4.0 * g - i as f32).clamp(0.0, 1.0);
+        t = std::array::from_fn(|k| t[k] + (c[k] - t[k]) * w);
+    }
+    t
+}
+
+/// Bakes a [`Rock`] material over UV1. Leaves out the per-object random UV offsets, mesh-scale
+/// tiling, stochastic tiling and terrain pigment; the shape map's brightness is taken at full
+/// strength, as seen from PS:BaseStrength.w metres or further.
+pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVertex; 3]]) -> Result<Option<EnvBake>> {
+    let mut load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
+        p.as_ref().map(|p| Ok(Rc::new(Image::from_texture(&packages.load(p)?)?))).transpose()
+    };
+    let (c1, n1, c2, n2) = (load(&r.detail[0][0])?, load(&r.detail[0][1])?, load(&r.detail[1][0])?, load(&r.detail[1][1])?);
+    let (ec, en, sm, sn) = (load(&r.extra_maps[0])?, load(&r.extra_maps[1])?, load(&r.shape)?, load(&r.shape_normal)?);
+    let area = |p: [[f32; 2]; 3]| ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs() / 2.0;
+    let a1: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv1))).sum();
+    let a0: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv0))).sum();
+    if a1 < 1e-6 {
+        return Ok(None);
+    }
+    let px = |i: &Option<Rc<Image>>| i.as_ref().map_or(0.0, |i| i.width.max(i.height) as f32);
+    let l = r.layer_uv.map(f32::abs);
+    let density = [px(&c1) * l[0].max(l[1]), px(&c2) * l[2].max(l[3]), px(&ec) * r.blend_uv[0].abs().max(r.blend_uv[1].abs()), px(&sm)]
+        .into_iter()
+        .fold(0.0, f32::max);
+    let size = (density * (a0 / a1).sqrt()).clamp(256.0, 4096.0) as u32;
+    let size = size.next_power_of_two().min(4096);
+    let attrs = |v: &EnvVertex| {
+        let ao = ((f32::from(v.color[3] >> 1)) * 2.007874).floor() / 255.0;
+        [v.uv0[0], v.uv0[1], f32::from(v.color[0]) / 255.0, f32::from(v.color[2]) / 255.0, ao, v.up[0], v.up[1], v.up[2]]
+    };
+    let lerp = |x: f32, y: f32, w: f32| x + (y - x) * w;
+    let lin = |c: f32| srgb_u8_to_linear(to_u8(c));
+    let texels = raster(triangles, size, attrs, |v: &[f32; 8]| {
+        let (u, vtx, vextra, vao) = ([v[0], v[1]], v[2], v[3], v[4]);
+        let at = |i: &Option<Rc<Image>>, s: [f32; 2], d: [f32; 4]| i.as_ref().map_or(d, |i| sample(i, u[0] * s[0], u[1] * s[1]));
+        let shape = at(&sm, r.shape_uv, [1.0, 0.5, 0.0, 0.0]);
+        let (u1, u2) = ([r.layer_uv[0], r.layer_uv[1]], [r.layer_uv[2], r.layer_uv[3]]);
+        let (d1, d2) = (at(&c1, u1, [0.5, 0.5, 0.5, 0.5]), at(&c2, u2, [0.5, 0.5, 0.5, 0.5]));
+        let (p1, p2) = (at(&n1, u1, [0.5, 0.5, 0.0, 0.5]), at(&n2, u2, [0.5, 0.5, 0.0, 0.5]));
+        let [bs, bv, ba, bb] = r.blend_strength;
+        // Detail two's weight: the height difference against the vertex weight and shape blue
+        let bias = vtx * bv + shape[2] * bs;
+        let w2 = (bias + r.blending[1] - (d1[3] * ba - d2[3] * bb - bias) / r.blending[0].max(0.01)).clamp(0.0, 1.0);
+        let tint = r.gradient.map(|(cs, _, s)| rock_gradient(&cs, at(&sm, s, [0.0; 4])[3]));
+        let col: [f32; 3] = std::array::from_fn(|k| {
+            let t = tint.map_or(1.0, |t| 2.0 * t[k]);
+            // Brightness from shape green: 1 + clamp(2 strength (g - 0.5), -1, 1)
+            let f = 1.0 + (2.0 * r.base_strength[2] * (shape[1] - 0.5)).clamp(-1.0, 1.0);
+            lerp(lin(d1[k]), lin(d2[k]), w2) * t * f
+        });
+        let rough_tint = tint.map_or(1.0, |t| t[3]);
+        let flip = |p: [f32; 4], s: f32| [(p[0] * 2.0 - 1.0) * s, -(p[1] * 2.0 - 1.0) * s];
+        let (na, nb) = (flip(p1, r.detail_normal[0]), flip(p2, r.detail_normal[1]));
+        let dn = [lerp(na[0], nb[0], w2), lerp(na[1], nb[1], w2)];
+        let sn = nrm(&sn, u[0] * r.shape_uv[0], u[1] * r.shape_uv[1]).unwrap_or([0.0, 0.0]).map(|c| c * r.base_strength[0]);
+        let sz = (1.0 - sn[0] * sn[0] - sn[1] * sn[1]).max(0.0).sqrt();
+        let e = match r.extra {
+            RockExtra::None => None,
+            RockExtra::Crease => Some((1.0 - shape[0]) * r.blend_shape[3] + vextra),
+            RockExtra::Up => {
+                // Up-ness of the detail+shape normal, its strength scaled by BlendParams.w
+                let (x, y, z) = (dn[0] + sn[0], dn[1] + sn[1], sz);
+                let len = (x * x + y * y + z * z).sqrt().max(1e-4);
+                let s = r.blend_params[3].clamp(0.0, 1.0);
+                let n = [x / len * s, y / len * s, 1.0 + (z / len - 1.0) * s];
+                Some((v[5] * n[0] + v[6] * n[1] + v[7] * n[2]) * r.blend_shape[3] + vextra)
+            }
+        };
+        let e = e.map(|e| e.clamp(0.0, 1.0));
+        let ex = at(&ec, r.blend_uv, [0.5, 0.5, 0.5, 0.0]);
+        let exn = at(&en, r.blend_uv, [0.5, 0.5, 0.0, 0.5]);
+        let wx = e.map_or(0.0, |e| rock_extra_weight(e, ex[3], r.blend_params, r.blend_shape[2]));
+        let btint: [f32; 4] = match r.gradient.zip(tint) {
+            Some(((_, c, _), t)) => {
+                let c = c.clamp(0.0, 1.0);
+                [1.0 + c * (2.0 * t[0] - 2.0), 1.0 + c * (2.0 * t[1] - 2.0), 1.0 + c * (2.0 * t[2] - 2.0), 1.0 + c * (t[3] - 1.0)]
+            }
+            None => [1.0; 4],
+        };
+        let shade_ao = (r.base_strength[1] * (shape[0] - 1.0) + 1.0).clamp(0.0, 1.0) * if r.vertex_ao { vao } else { 1.0 };
+        let ao = (shade_ao + (1.0 - r.blend_shape[1]) * wx).clamp(0.0, 1.0);
+        let base: [f32; 3] = std::array::from_fn(|k| lerp(col[k], lin(ex[k]) * btint[k], wx) * ao);
+        let rough = lerp((lerp(p1[3], p2[3], w2) * rough_tint).clamp(0.0, 1.0), (exn[3] * btint[3]).clamp(0.0, 1.0), wx).max(0.04);
+        let metal = if r.metal_map {
+            let m = r.specular[0];
+            tint.map_or(m, |t| m + (0.5 * r.specular.iter().sum::<f32>()).clamp(0.0, 1.0) * m * (2.0 * t[0] - 1.0))
+        } else {
+            metal_from_specular(r.specular.iter().fold(0.0, |a: f32, &b| a.max(b)))
+        };
+        // Normal: details lerp to the extra layer's, added to the shape normal flattened under it
+        let xn = [(exn[0] * 2.0 - 1.0), -(exn[1] * 2.0 - 1.0)];
+        let nn = [lerp(dn[0], xn[0], wx), lerp(dn[1], xn[1], wx)];
+        let flat = wx * (1.0 - r.blend_shape[0]);
+        let s = [sn[0] * (1.0 - flat), sn[1] * (1.0 - flat), lerp(sz, 1.0, flat)];
+        let (x, y, z) = (s[0] + nn[0], s[1] + nn[1], s[2]);
+        let len = (x * x + y * y + z * z).sqrt().max(1e-4);
+        [base[0], base[1], base[2], metal.clamp(0.0, 1.0), rough, x / len, y / len, 0.0]
+    });
+    Ok(Some(finish(&texels, size, [0.0; 3])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +764,17 @@ mod tests {
         // UpBlend {0,1,1,..}: a face pointing straight up takes the blend layer fully
         assert_eq!(up_bias(0.0, 1.0, [0.0, 1.0, 1.0, 0.25]), 1.0);
         assert_eq!(up_bias(0.2, -1.0, [0.0, 1.0, 1.0, 0.25]), 0.2);
+    }
+
+    #[test]
+    fn rock_extra_layer_and_tint_gradient() {
+        // Full base value, no bias, power 1, strength 1: the extra layer covers fully
+        assert_eq!(rock_extra_weight(1.0, 1.0, [0.0, 1.0, 1.0, 1.0], 1.0), 1.0);
+        // Height above the base value pushes it back: 0.5 - 1 * (1 - 0.5) = 0
+        assert_eq!(rock_extra_weight(0.5, 1.0, [0.0, 1.0, 1.0, 1.0], 1.0), 0.0);
+        let c = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 2.0]];
+        assert_eq!(rock_gradient(&c, 0.0), [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(rock_gradient(&c, 0.25), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(rock_gradient(&c, 1.0), [1.0, 1.0, 1.0, 2.0]);
     }
 }
