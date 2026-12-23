@@ -377,10 +377,32 @@ pub struct Blend {
     pub uv_offset: [f32; 2],
     pub uv_scale: [f32; 4],
     pub metal_map: bool,
+    /// SkinFillB DETAILING=PACKED_TEXTURE_BLEND (permutations 8281041, 8280241): both maps' green is
+    /// albedo, only the first layer is tinted (lerp(tint x g0, g1, w)), metal 0, roughness 0.5.
+    pub skin: bool,
 }
 
 impl Blend {
     pub fn from_material(m: &Material) -> Option<Blend> {
+        if m.get("Shader2").is_some_and(|s| s.ends_with("/SkinFillBDeferred.hlsl")) && m.get("DETAILING") == Some("PACKED_TEXTURE_BLEND") {
+            let uv = |k: &str| m.color(&format!("PS:{k}")).unwrap_or([1.0; 4]);
+            let (a, b) = (uv("UvScale"), uv("UvScale1"));
+            let tint = std::array::from_fn(|i| m.color(&format!("PS:TintColor{i}")).map_or([0.5; 3], |c| [c[0], c[1], c[2]]));
+            return Some(Blend {
+                pack: [m.texture("DiffuseMap"), m.texture("DiffuseMap1")],
+                normal: [m.texture("NormalMap"), m.texture("NormalMap1")],
+                diffuse: None,
+                height: m.texture("HeightMap"),
+                height_strength: 1.0,
+                blending: [m.float("PS:BlendingConstant").unwrap_or(0.5), 0.0],
+                tint: BlendTint::Quadrants([tint, [[0.5; 3]; 4]]),
+                up: None,
+                uv_offset: [0.0; 2],
+                uv_scale: [a[0], a[1], b[0], b[1]],
+                metal_map: true,
+                skin: true,
+            });
+        }
         let family = m.props.iter().any(|(k, (v, _))| {
             k.starts_with("Shader") && (v.ends_with("/PBRFillDeferred.hlsl") || v.ends_with("/OccludedPBRFillDeferred.hlsl"))
         });
@@ -412,8 +434,18 @@ impl Blend {
             uv_offset: [offset[0], offset[1]],
             uv_scale: m.color("PS:UvScale").filter(|_| m.flag("UV_TILE")).unwrap_or([1.0; 4]),
             metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
+            skin: false,
         })
     }
+}
+
+/// One SkinFillB PACKED_TEXTURE_BLEND texel: lerp(tint x g0, g1, w) from the maps' green (with the
+/// shader's black-level fix), normals lerped by w, metal 0, roughness 0.5 (o3 = 0, 0.5, 0, 1).
+fn skin_texel(t: [f32; 3], s0: [f32; 4], s1: [f32; 4], w: f32, na: [f32; 2], nb: [f32; 2]) -> [f32; 8] {
+    let g = |s: [f32; 4]| (srgb_u8_to_linear(to_u8(s[1])) - 0.012983) * 1.013154;
+    let lerp = |x: f32, y: f32| x + (y - x) * w;
+    let a = t.map(|c| lerp(c * g(s0), g(s1)));
+    [a[0], a[1], a[2], 0.0, 0.5, lerp(na[0], nb[0]), lerp(na[1], nb[1]), 0.0]
 }
 
 /// The blend layer's weight: with a height map `saturate(v + base - (h - v) / max(c, 0.01))`,
@@ -496,6 +528,9 @@ pub fn bake_blend(b: &Blend, packages: &mut TexturePackages, triangles: &[[EnvVe
                     }
                     t.map(|c| 2.0 * c)
                 };
+                if b.skin {
+                    return skin_texel(layer(&p0, &colors[0], u), s0, s1, w, na, nrm(&n1, ub[0], ub[1]).unwrap_or(flat));
+                }
                 let (a, bb) = (layer(&p0, &colors[0], u), layer(&p1, &colors[1], ub));
                 let t: [f32; 3] = std::array::from_fn(|k| lerp(a[k], bb[k], w) + 1e-4);
                 let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
@@ -732,6 +767,17 @@ pub fn bake_rock(r: &Rock, packages: &mut TexturePackages, triangles: &[[EnvVert
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skin_blend_tints_only_the_first_layer() {
+        // g = 1 (linear) on both layers: w = 0 keeps the tint, w = 1 drops it
+        let s = [1.0, 1.0, 0.0, 0.0];
+        let k = (1.0 - 0.012983) * 1.013154;
+        let a = skin_texel([0.5, 1.0, 2.0], s, s, 0.0, [0.2, 0.0], [0.0, 0.4]);
+        assert!((a[0] - 0.5 * k).abs() < 1e-5 && (a[2] - 2.0 * k).abs() < 1e-5 && a[3] == 0.0 && a[4] == 0.5);
+        let b = skin_texel([0.5, 1.0, 2.0], s, s, 1.0, [0.2, 0.0], [0.0, 0.4]);
+        assert!((b[0] - k).abs() < 1e-5 && (b[6] - 0.4).abs() < 1e-6);
+    }
+
     use super::*;
 
     #[test]

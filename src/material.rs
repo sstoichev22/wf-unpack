@@ -404,6 +404,8 @@ pub struct PbrDetail {
     pub cavity: [[f32; 4]; 3],
     /// SPECULARMAP_IS_METALMAP: the pack map's red is metalness rather than specular.
     pub metal: bool,
+    /// LAYERS=X1..X4: how many of the red, green, blue, alpha layers the shader samples.
+    pub layers: usize,
 }
 
 /// CharacterFillDeferred LAYERS=X4: four tileable materials (black, red, green, blue) blended by the
@@ -499,6 +501,9 @@ pub struct Plan {
     pub unsupported: Vec<String>,
     /// `PS:HairTintColor`: hair/fur cards, white strands on black; luminance is coverage, colour is this tint.
     pub hair_tint: Option<[f32; 3]>,
+    /// SkinFillB DETAILING=PACKED_TEXTURE_DETAIL_DIFFUSE: the diffuse map's alpha tiled by
+    /// (DiffuseDetailUvScale / UvScale), x 2 x DiffuseDetailMinMaxIntensity.z, multiplies the albedo.
+    pub detail_diffuse: Option<([f32; 2], f32)>,
     /// `DETAILING=HAIR_DETAILS` (HairFillDeferred 180C8001): `PS:HairDetailsParams`, the strengths of
     /// the diffuse map's depth (R), AO (G), roots (B) and opacity (A) channels.
     pub hair_details: Option<[f32; 4]>,
@@ -671,8 +676,17 @@ impl Plan {
         // SkinFillB / SkinDetailFill always sample TX:DiffuseMap (t0) rgb (permutation 4000003);
         // SkinFillB DETAILING=PACKED_TEXTURE* packs it instead: G albedo, A tint quadrants (8281041)
         let skin = family("/SkinFillBDeferred.hlsl") || family("/SkinDetailFillDeferred.hlsl");
-        let skin_packed = skin && m.get("DETAILING").is_some_and(|d| d.starts_with("PACKED_TEXTURE"));
-        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr || (effects && m.flag("USE_DIFFUSE_MAP")) || skin)
+        // MetalFill DETAILING=PACKED_TEXTURE (permutation 10320001) packs DiffuseMap the same way, untiled
+        // SkinFillB 201001: albedo = g x 2 x alpha(UV x DiffuseDetailUvScale) x Intensity near the
+        // camera, fading to g between DiffuseDetailMinMaxIntensity.x and .y metres; baked near
+        let detail_diffuse = (skin && m.get("DETAILING") == Some("PACKED_TEXTURE_DETAIL_DIFFUSE")).then(|| {
+            let uv = m.color("PS:UvScale").unwrap_or([1.0; 4]);
+            let d = m.get("PS:DiffuseDetailUvScale").and_then(parse_floats).filter(|v| v.len() >= 2).unwrap_or(vec![1.0, 1.0]);
+            let k = m.color("PS:DiffuseDetailMinMaxIntensity").map_or(1.0, |c| c[2]);
+            ([d[0] / uv[0].max(1e-3), d[1] / uv[1].max(1e-3)], k)
+        });
+        let skin_packed = (skin || family("/MetalFillDeferred.hlsl")) && m.get("DETAILING").is_some_and(|d| d.starts_with("PACKED_TEXTURE"));
+        let mut albedo = (m.flag("DIFFUSE_MAP") || plain_pbr || (effects && m.flag("USE_DIFFUSE_MAP")) || skin || skin_packed)
             .then(|| tex("DiffuseMap"))
             .flatten()
             .map(|t| if skin_packed { Source::Channel(t, 1) } else { Source::Rgb(t) })
@@ -697,8 +711,9 @@ impl Plan {
             .unwrap_or(Source::Constant(0.0));
         // CharacterPBRDetail layering, X3 (Sentients) or X4: tileable layers picked by a character tint mask
         // CharacterFillDeferred also has X1 (black + red) and X2 (+ green), e.g. permutation 420B
+        // CharacterPBRDetail X1/X2 likewise sample only the first layer(s)
         let char_fill_x12 = matches!(m.get("LAYERS"), Some("X1" | "X2"))
-            && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterFillDeferred.hlsl"));
+            && m.get("Shader2").is_some_and(|s| s.ends_with("/CharacterFillDeferred.hlsl") || s.ends_with("/CharacterPBRDetailDeferred.hlsl"));
         let char_layers = (char_fill_x12 || matches!(m.get("LAYERS"), Some("X3" | "X4")))
             && ["CharacterTintMask", "DetailsAoMap", "MacroPackMap"]
                 .iter()
@@ -892,6 +907,12 @@ impl Plan {
                 cavity: ["AoStrength", "RoughnessMultiplier", "SpecularMultiplier"]
                     .map(|k| c(&format!("MicroCavity{k}"))),
                 metal: m.flag("SPECULARMAP_IS_METALMAP"),
+                layers: match m.get("LAYERS") {
+                    Some("X1") => 1,
+                    Some("X2") => 2,
+                    Some("X3") => 3,
+                    _ => 4,
+                },
             }
         });
         let x4_mask = (char_layers && pbr_detail.is_none())
@@ -965,9 +986,11 @@ impl Plan {
             Some("HAIR_DETAILS" | "EYE_TINT") => None,
             // SkinFillB 8281041: 2 x lerp(0.5, TintColor0..3) by DiffuseMap alpha quadrants at
             // frac(UV x UvScale) x 0.5, unset colours neutral (0.5)
+            // DETAIL_DIFFUSE (201001) has no tint: its alpha is a tiled detail map instead
+            Some("PACKED_TEXTURE_DETAIL_DIFFUSE") if skin_packed => None,
             Some(d) if skin_packed => {
-                if d != "PACKED_TEXTURE" {
-                    unsupported.push(format!("DETAILING={d} (vertex-height detail layer)"));
+                if d == "PACKED_TEXTURE_BLEND" {
+                    unsupported.push(format!("DETAILING={d} (blend part)"));
                 }
                 tex("DiffuseMap").map(|mask| Tint {
                     mask,
@@ -1094,6 +1117,7 @@ impl Plan {
             vertex_ao: m.flag("VERTEX_AO"),
             ao_power: if hair { m.float("PS:AOPower").unwrap_or(1.0) } else { 1.0 },
             hair_tint: m.color("PS:HairTintColor").map(|c| [c[0], c[1], c[2]]),
+            detail_diffuse,
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
             eye_tint: (m.get("DETAILING") == Some("EYE_TINT")).then(|| {
@@ -1339,6 +1363,25 @@ mod plan_tests {
         assert_eq!((t.colors[0], t.colors[3][0]), ([0.5; 4], 0.6));
         assert_eq!(plan.uv_transform, Some(([2.0, 2.0], [0.0, 0.0])));
         assert!(plan.unsupported.iter().all(|u| !u.starts_with("environment")));
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/SkinFillBDeferred.hlsl"),
+            ("DETAILING", "PACKED_TEXTURE_DETAIL_DIFFUSE"),
+            ("TX:DiffuseMap", "D.png"),
+            ("PS:UvScale", "{2,2,4,4}"),
+            ("PS:DiffuseDetailUvScale", "{4,4}"),
+            ("PS:DiffuseDetailMinMaxIntensity", "{6,15,0.7}"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!((plan.detail_diffuse, plan.tint.is_none()), (Some(([2.0, 2.0], 0.7)), true));
+        assert!(plan.unsupported.is_empty());
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/MetalFillDeferred.hlsl"),
+            ("DETAILING", "PACKED_TEXTURE"),
+            ("TX:DiffuseMap", "D.png"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!(plan.albedo, Source::Channel("/Lotus/W/D.png".into(), 1));
+        assert_eq!(plan.tint.map(|t| t.layout), Some(MaskLayout::PackAlphaQuadrants));
         let m = material(&[("Shader2", "/EE/Shaders/Deferred/SkinDetailFillDeferred.hlsl"), ("TX:DiffuseMap", "D.png")]);
         let plan = Plan::new(&m, |_| true);
         assert_eq!(plan.albedo, Source::Rgb("/Lotus/W/D.png".into()));
