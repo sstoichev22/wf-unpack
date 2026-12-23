@@ -525,6 +525,9 @@ pub struct Plan {
     pub hair_details: Option<[f32; 4]>,
     /// `DETAILING=EYE_TINT` (EyeFillDeferred 18361): see [`EyeTint`].
     pub eye_tint: Option<EyeTint>,
+    /// `SKIN_ALBEDO=HEMO_MELANIN` (SkinDetailFillDeferred 12401): the albedo source is `TX:HemoMap`;
+    /// see [`Hemo`].
+    pub hemo: Option<Hemo>,
     /// VERTEX_TINT_STACK and VERTEX_ALPHA_TINT_STACK: the colour multiplier of each stack layer
     /// (VS:BaseTintColor, then VS:TintColor0-3), chosen per vertex (see `Vertex::stack`).
     pub vertex_tints: Option<VertexTints>,
@@ -635,6 +638,20 @@ pub struct EyeTint {
     pub specular: [f32; 3],
 }
 
+/// SkinDetailFillDeferred `SKIN_ALBEDO=HEMO_MELANIN`: skin colour from Beer-Lambert absorption of
+/// haemoglobin (HemoMap red) and melanin (green), with veins (blue) mixed into the haemoglobin colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hemo {
+    pub hemo_color: [f32; 3],
+    pub hemo_amount: f32,
+    pub hemo_cavity: f32,
+    pub mel_color: [f32; 3],
+    pub mel_flatten: f32,
+    pub mel_amount: f32,
+    pub veins: [f32; 4],
+    pub tone: [f32; 3],
+}
+
 /// How CharacterFillDeferred colours its emissive map (pixel shader permutations 3624F, 362CF).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharEmission {
@@ -710,8 +727,9 @@ impl Plan {
             .map(|t| if skin_packed { Source::Channel(t, 1) } else { Source::Rgb(t) })
             .or_else(|| from_pack(1))
             .unwrap_or(Source::Constant(1.0));
-        if skin && m.get("SKIN_ALBEDO") == Some("HEMO_MELANIN") {
-            unsupported.push("SKIN_ALBEDO=HEMO_MELANIN (skin tone from haemoglobin/melanin maps)".into());
+        let hemo_map = (skin && m.get("SKIN_ALBEDO") == Some("HEMO_MELANIN")).then(|| tex("HemoMap")).flatten();
+        if let Some(t) = &hemo_map {
+            albedo = Source::Rgb(t.clone());
         }
         let roughness = m
             .flag("ROUGHNESS_MAP")
@@ -747,6 +765,10 @@ impl Plan {
         .then(|| tex("NormalMap"))
         .flatten()
         .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
+        // SkinFillB / SkinDetailFill: t0 is TX:MacroNormalMap (rg); the pores array detail is left out
+        if skin {
+            normal = normal.or_else(|| tex("MacroNormalMap"));
+        }
         // Liquids have no colour map: a refracting surface over scrolling normal maps. Their first
         // normal map and reflection roughness stand in; shortcut: RefractionTintColor stands for
         // the refraction, an opaque approximation of a transparent surface
@@ -1182,6 +1204,20 @@ impl Plan {
             detail_diffuse,
             hair_details: (m.get("DETAILING") == Some("HAIR_DETAILS"))
                 .then(|| m.color("PS:HairDetailsParams").unwrap_or([1.0; 4])),
+            hemo: hemo_map.is_some().then(|| {
+                let c = |k: &str, d: [f32; 4]| m.color(k).unwrap_or(d);
+                let rgb = |v: [f32; 4]| [v[0], v[1], v[2]];
+                Hemo {
+                    hemo_color: rgb(c("PS:HemoglobinColor", [0.47, 0.015, 0.012, 1.0])),
+                    hemo_amount: m.float("PS:HemoglobinAmount").unwrap_or(0.5),
+                    hemo_cavity: m.float("PS:HemoglobinCavityAmount").unwrap_or(0.0),
+                    mel_color: rgb(c("PS:MelaninColor", [0.1, 0.043, 0.022, 1.0])),
+                    mel_flatten: m.float("PS:MelaninFlatten").unwrap_or(0.0),
+                    mel_amount: m.float("PS:MelaninAmount").unwrap_or(0.5),
+                    veins: c("PS:VeinsColor", [0.0; 4]),
+                    tone: rgb(c("PS:SkinToneColor", [1.0; 4])),
+                }
+            }),
             eye_tint: (m.get("DETAILING") == Some("EYE_TINT")).then(|| {
                 let c = |k: &str, d: [f32; 4]| {
                     let c = m.color(k).unwrap_or(d);

@@ -888,6 +888,25 @@ pub fn hair_details_texel(p: [f32; 4], d: [f32; 4], hair: [f32; 3], t: [f32; 3])
     std::array::from_fn(|k| (2.0 * hair[k] * t[k] * f).min(1.0))
 }
 
+/// Linear albedo of a HEMO_MELANIN texel (SkinDetailFillDeferred 12401) from the raw HemoMap
+/// `m` (haemoglobin, melanin, veins), with no cavity (specular map alpha 0): each pigment's colour is
+/// raised to d = 1 - 2^(-1.137504 a²) of its amount a; albedo = 0.5 lerp(dM, product × SkinToneColor,
+/// 1 - dH dM).
+pub fn hemo_texel(h: &crate::material::Hemo, m: [f32; 3]) -> [f32; 3] {
+    let d = |a: f32| 1.0 - (-1.137504 * a.max(0.001).powi(2)).exp2();
+    let dh = d((h.hemo_cavity + m[0]) * h.hemo_amount);
+    let v = (m[2] * h.veins[3]).clamp(0.0, 1.0);
+    let x = ((1.0 - m[1]) * 1.111111).clamp(0.0, 1.0);
+    let yy = ((0.1 - m[1]) * 10.0).clamp(0.0, 1.0);
+    let dm = d(0.9 * x + yy * (2.0 - 0.9 * x) + h.mel_amount);
+    let c: [f32; 3] = std::array::from_fn(|k| {
+        let ch = h.hemo_color[k].max(1e-6).powf(dh);
+        (ch + (h.veins[k] - ch) * v) * h.mel_color[k].max(1e-6).powf(dm) * h.tone[k]
+    });
+    let w = 1.0 - dh * dm;
+    c.map(|ck| (0.5 * (dm + w * (ck - dm))).clamp(0.0, 1.0))
+}
+
 /// Linear albedo of an EYE_TINT texel (EyeFillDeferred 18361) at UV `uv` with linear diffuse `dif`:
 /// fall = 1 - min(|uv - 0.5| / IrisRadius, 1)², m = min(10 fall, 1),
 /// k = saturate(0.5 dif.g + 1 - 1.5 fall)^1.5 × m, albedo = 2 lerp(lerp(0.5, outer, m), inner, k) ×
@@ -1105,6 +1124,10 @@ pub fn bake(plan: &Plan, packages: &mut TexturePackages, cache: &mut TextureCach
                     if let Some(e) = &plan.eye_tint {
                         let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
                         c_lin = eye_texel(e, uv, a_lin);
+                    }
+                    if let Some(hm) = &plan.hemo {
+                        // HemoMap is data: undo the sRGB decode that gave a_lin
+                        c_lin = hemo_texel(hm, a_lin.map(linear_to_srgb));
                     }
                     if spec_tints_base {
                         let s =
@@ -1727,6 +1750,7 @@ mod tests {
             albedo_scale: [1.0; 3],
             hair_details: None,
             eye_tint: None,
+            hemo: None,
             vertex_tints: None,
             layers: None,
             char_x4: None,
@@ -2005,6 +2029,13 @@ mod tests {
         // Iris centre with dark diffuse green: k = 0, outer tint
         let c = eye_texel(&e, [0.5, 0.5], [0.2, 0.0, 0.2]);
         assert!((c[0] - 0.2).abs() < 1e-5, "{c:?}");
+        // No pigment: half the skin tone; full melanin pulls toward grey dM
+        let mut h = crate::material::Hemo { hemo_color: [0.5; 3], hemo_amount: 0.0, hemo_cavity: 0.0, mel_color: [0.1; 3], mel_flatten: 0.0, mel_amount: 0.0, veins: [0.0; 4], tone: [0.8, 0.6, 0.4] };
+        let c = hemo_texel(&h, [0.0, 1.0, 0.0]);
+        assert!((c[0] - 0.4).abs() < 1e-3 && (c[2] - 0.2).abs() < 1e-3, "{c:?}");
+        h.mel_amount = 10.0;
+        let c = hemo_texel(&h, [0.0, 1.0, 0.0]);
+        assert!((c[0] - 0.05 * 0.8).abs() < 1e-3, "{c:?}");
     }
 
     #[test]
