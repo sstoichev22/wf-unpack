@@ -336,7 +336,8 @@ pub struct FxBake {
 /// clips (view and depth dependent) and the fog volume.
 pub fn bake_fx(fx: &Fx, packages: &mut TexturePackages) -> Result<Option<FxBake>> {
     let mut load = |p: &Option<String>| -> Result<Option<Rc<Image>>> {
-        p.as_ref().map(|p| Ok(Rc::new(Image::from_texture(&packages.load(p)?)?))).transpose()
+        // Runtime render targets (e.g. /EE/Materials/PortraitTarget) have no texture data; treat them as unbound.
+        p.as_ref().filter(|p| packages.contains(p)).map(|p| Ok(Rc::new(Image::from_texture(&packages.load(p)?)?))).transpose()
     };
     let imgs = fx.layers.iter().map(|l| load(&l.texture)).collect::<Result<Vec<_>>>()?;
     let detail = fx.detail.as_ref().map(|(l, a)| Ok::<_, anyhow::Error>((l, load(&l.texture)?, *a))).transpose()?;
