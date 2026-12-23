@@ -450,8 +450,11 @@ impl Plan {
         // EffectsPBRFillDeferred (permutations 20001, 10000401): the same pack map and TX:NormalMap
         // at UV0 x PS:UvScale.xy, TX:DiffuseMap instead of pack G when USE_DIFFUSE_MAP=1
         let effects = family("/EffectsPBRFillDeferred.hlsl");
+        // IceFillDeferred (permutation 1): pack map t0 and TX:NormalMap t1 at UV0 x PS:UvScale.xy,
+        // albedo pack G x DiffuseColor (cb4); the core maps behind it are parallax-offset by the view
+        let ice = family("/IceFillDeferred.hlsl");
         // PACK_MAP_BLEND blends PackMap with PackMap1; the first one stands for both
-        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP") || snow || effects)
+        let packmap = (matches!(m.get("PACKMAP"), Some("PACK_MAP" | "PACK_MAP_BLEND")) || m.flag("PACK_MAP") || snow || effects || ice)
             .then(|| tex("PackMap"))
             .flatten()
             // ParallaxWindowDeferred (permutation 133): TX:GlassPackMap is a pack map with the
@@ -498,7 +501,8 @@ impl Plan {
             || (char_layers && m.get("NORMALS").is_none())
             // SnowFillDeferred: TX:NormalMap (t1) at the pack map's UV
             || snow
-            || effects)
+            || effects
+            || ice)
         .then(|| tex("NormalMap"))
         .flatten()
         .or_else(|| (m.get("DETAILING") == Some("TINT_MASK_PACKMAP")).then(|| tex("GlassNormalMap")).flatten());
@@ -754,7 +758,7 @@ impl Plan {
         // Pack and normal maps at UV0 x PS:UvScale.xy: SnowFillDeferred (permutation 405, + time
         // PS:UvPan) and PBRFillDeferred UV_TILE=1 (suffix bit 0x04, after adding VS:UvOffset)
         let scale = m.color("PS:UvScale").map(|c| [c[0], c[1]]);
-        let uv_transform = if snow || effects {
+        let uv_transform = if snow || effects || ice {
             scale.map(|s| (s, [0.0; 2]))
         } else if family("/PBRFillDeferred.hlsl") && m.flag("UV_TILE") && blend.is_none() && tint.is_none() {
             let o = m.color("VS:UvOffset").unwrap_or([0.0; 4]);
@@ -767,6 +771,7 @@ impl Plan {
         // phase (2405) or a vertex value (405); taken at its mean, 0.5
         let albedo_scale = match (snow, m.color("PS:DiffuseColor"), m.color("PS:DiffuseColorTwo")) {
             (true, Some(a), Some(b)) => std::array::from_fn(|k| (a[k] + b[k]) / 2.0),
+            _ if ice => m.color("PS:DiffuseColor").map_or([1.0; 3], |c| [c[0], c[1], c[2]]),
             // EffectsPBRFill, seen head-on: 2 lerp(lerp(0.5, TintColor, TintSwitches.x),
             // SecondaryTintColor, SecondaryTintColor.a SecondaryTintSwitches.x)
             _ if effects && m.get("DETAILING").is_none_or(|d| d == "NONE") => {
@@ -776,8 +781,11 @@ impl Plan {
             }
             _ => [1.0; 3],
         };
-        if snow || effects {
+        if snow || effects || ice {
             unsupported.retain(|u| !u.starts_with("environment layers"));
+        }
+        if ice {
+            unsupported.push("ice core layers (view-dependent parallax)".into());
         }
         Plan {
             uv_transform,
@@ -1018,6 +1026,15 @@ mod plan_tests {
         let plan = Plan::new(&m, |_| true);
         assert_eq!(plan.albedo, Source::Rgb("/Lotus/W/D.png".into()));
         assert_eq!(plan.uv_transform, Some(([2.0, 2.0], [1.0, 0.0])));
+        let m = material(&[
+            ("Shader2", "/EE/Shaders/Deferred/IceFillDeferred.hlsl"),
+            ("TX:PackMap", "P"),
+            ("PS:UvScale", "{3,3,1,1}"),
+            ("PS:DiffuseColor", "{0.5,0.6,0.7,1}"),
+        ]);
+        let plan = Plan::new(&m, |_| true);
+        assert_eq!((plan.metalness, plan.albedo_scale), (Source::Channel("/Lotus/W/P".into(), 0), [0.5, 0.6, 0.7]));
+        assert_eq!(plan.uv_transform, Some(([3.0, 3.0], [0.0, 0.0])));
         // Untinted (0.5) gives 1; a full secondary colour replaces the tint
         assert_eq!(effects_tint([0.5; 4], 1.0, [0.0; 4], 0.0), [1.0; 3]);
         assert_eq!(effects_tint([1.0, 0.0, 0.0, 1.0], 1.0, [0.25; 4], 1.0), [0.5; 3]);
