@@ -1829,6 +1829,12 @@ fn check_materials_cmd(game: &Path, survey: bool) -> Result<()> {
         let mut all_textured = true;
         for name in &names {
             slots += 1;
+            // An empty name (`""` in a Materials= list, or empty in an entity or level list): no material
+            if name.trim_matches('"').is_empty() {
+                note("slot has no material (empty name)".into(), &e.path);
+                all_textured = false;
+                continue;
+            }
             let path = material::resolve_path(material::folder(&e.path), name);
             if !plans.contains_key(&path) {
                 let plan = pbr::plan_material(

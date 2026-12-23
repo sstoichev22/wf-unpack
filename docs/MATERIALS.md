@@ -137,7 +137,9 @@ and stochastic tiling.
   normal and roughness for reflections. Scrolling, flipbooks, fresnel, soft clips, vertex
   colours and fog are left out.
 
-The 188 slots whose material is not in Packages.bin name 91 materials: 84 are an empty
-name (`""`, the slot has no material) and 7 (e.g.
-`/Lotus/Objects/Grineer/Structural/Rocks/RockDesertD`, `/EE/Types/Editor/InvisMat`) are in no
-package at all, `H.Misc` included, so there is nothing to fall back to.
+`check-materials` counts slots with an empty name (`""` in a `Materials=` list, or empty in
+an entity's or level's material list; 189) as having no material. The 11 slots whose material
+is not in Packages.bin name 7 materials that are in no package at all, `H.Misc` included
+(e.g. `/Lotus/Objects/Grineer/Structural/Rocks/RockDesertD`, `/EE/Types/Editor/InvisMat`, and
+`IncarnonAdaptersSet4Mat`, whose package is spelt `InvarnonAdaptersSet4Mat`), so there is
+nothing to fall back to.
