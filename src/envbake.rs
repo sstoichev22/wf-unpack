@@ -61,6 +61,9 @@ pub struct Arch {
     pub multipliers: [[f32; 4]; 3],
     /// PS:EmissiveTintColor.
     pub emissive: [f32; 3],
+    /// DETAILING=DIFFUSE_MAP (pixel permutation 197C01): TX:DiffuseMap at UV0 times the layers'
+    /// grey and the vertex AO is the albedo, with no tint (nor AuxTintColor) and no doubling.
+    pub diffuse: Option<String>,
 }
 
 impl Arch {
@@ -114,6 +117,7 @@ impl Arch {
             ] },
             multipliers: [vs("RoughnessMultiplier", [1.0; 4]), vs("SpecularMultiplier", [1.0; 4]), vs("DetailLayerMultiplier", [1.0; 4])],
             emissive: rgb(c("EmissiveTintColor", [0.0; 4])),
+            diffuse: m.texture("DiffuseMap").filter(|_| m.get("DETAILING") == Some("DIFFUSE_MAP")),
         })
     }
 }
@@ -183,11 +187,11 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[EnvVert
         cache.insert(p.clone(), Rc::clone(&img));
         Ok(Some(img))
     };
-    let [tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1] = [
-        &a.tile, &a.trim_pack, &a.aux, &a.macro_map, &a.normal, &a.trim_normal, &a.aux_normal, &a.detail_normal, &a.trim_emissive,
+    let [tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1, dm] = [
+        &a.tile, &a.trim_pack, &a.aux, &a.macro_map, &a.normal, &a.trim_normal, &a.aux_normal, &a.detail_normal, &a.trim_emissive, &a.diffuse,
     ]
     .map(load);
-    let (tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1) = (tile?, trim_pack?, aux?, macro_map?, n0?, n1?, n2?, nd?, e1?);
+    let (tile, trim_pack, aux, macro_map, n0, n1, n2, nd, e1, dm) = (tile?, trim_pack?, aux?, macro_map?, n0?, n1?, n2?, nd?, e1?, dm?);
     let area = |p: [[f32; 2]; 3]| ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs() / 2.0;
     let a1: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv1))).sum();
     let a0: f32 = triangles.iter().map(|t| area(t.map(|v| v.uv0))).sum();
@@ -234,7 +238,13 @@ pub fn bake_arch(a: &Arch, packages: &mut TexturePackages, triangles: &[[EnvVert
                 let lin = |g: f32| srgb_u8_to_linear(to_u8(g));
                 let grey = lerp(lin(pack[1]), lin(h[1]), w);
                 let shade = if trim { 1.0 } else { mac[1].min(1.0) } * if a.vertex_ao { v[12] } else { 1.0 };
-                let base: [f32; 3] = std::array::from_fn(|k| lerp(v[4 + k], a.aux_tint[k], w * a.aux_tint[3]) * 2.0 * grey * shade);
+                let base: [f32; 3] = match &dm {
+                    Some(i) => {
+                        let d = sample(i, u0, v0);
+                        std::array::from_fn(|k| srgb_u8_to_linear(to_u8(d[k])) * grey * shade)
+                    }
+                    None => std::array::from_fn(|k| lerp(v[4 + k], a.aux_tint[k], w * a.aux_tint[3]) * 2.0 * grey * shade),
+                };
                 let metal = lerp((pack[0] * v[8]).clamp(0.0, 1.0), h[0], w);
                 let metal = if a.metal_map { metal } else { metal_from_specular(metal) };
                 let rough_src = if trim || !a.macro_details { pack[2] } else { mac[3].max(pack[2]) };
@@ -377,6 +387,10 @@ pub struct Blend {
     pub uv_offset: [f32; 2],
     pub uv_scale: [f32; 4],
     pub metal_map: bool,
+    /// PACKMAP=PACK_MAP with a *_BLEND tint (PBRFill permutations 8004C0001, A205C0111,
+    /// 920AC0101): one pack map, only the tint is lerped by the vertex value (`lerp(TintColor,
+    /// TintColorBlend, v1.z)`); both "layers" are the first one.
+    pub single: bool,
 }
 
 impl Blend {
@@ -384,9 +398,11 @@ impl Blend {
         let family = m.props.iter().any(|(k, (v, _))| {
             k.starts_with("Shader") && (v.ends_with("/PBRFillDeferred.hlsl") || v.ends_with("/OccludedPBRFillDeferred.hlsl"))
         });
-        if !family || m.get("PACKMAP") != Some("PACK_MAP_BLEND") {
+        let single = m.get("PACKMAP") == Some("PACK_MAP");
+        if !family || !(single || m.get("PACKMAP") == Some("PACK_MAP_BLEND")) {
             return None;
         }
+        let second = |k: &str| if single { k.trim_end_matches('1').to_string() } else { k.to_string() };
         let rgb = |k: &str| m.color(&format!("PS:{k}")).map_or([0.5; 3], |c| [c[0], c[1], c[2]]);
         let tint = match m.get("DETAILING")? {
             "TINT_MASK_PACK_MAP_BLEND" => BlendTint::Quadrants([
@@ -398,20 +414,21 @@ impl Blend {
         };
         let offset = m.color("VS:UvOffset").filter(|_| m.flag("UV_TILE")).unwrap_or([0.0; 4]);
         Some(Blend {
-            pack: [m.texture("PackMap"), m.texture("PackMap1")],
-            normal: [m.texture("NormalMap"), m.texture("NormalMap1")],
+            pack: [m.texture("PackMap"), m.texture(&second("PackMap1"))],
+            normal: [m.texture("NormalMap"), m.texture(&second("NormalMap1"))],
             diffuse: m.texture("DiffuseMap").filter(|_| m.flag("DIFFUSE_MAP")),
-            height: m.texture("HeightMap").filter(|_| matches!(m.get("HEIGHT_BLENDING"), Some("HEIGHT_MAP_BLENDING" | "RED_HEIGHT_OPACITY"))),
+            height: m.texture("HeightMap").filter(|_| !single && matches!(m.get("HEIGHT_BLENDING"), Some("HEIGHT_MAP_BLENDING" | "RED_HEIGHT_OPACITY"))),
             height_strength: match m.get("HEIGHT_BLENDING") {
                 Some("RED_HEIGHT_OPACITY") => m.float("PS:HeightBlendStrength").unwrap_or(1.0).clamp(0.0, 1.0),
                 _ => 1.0,
             },
             blending: [m.float("PS:BlendingConstant").unwrap_or(0.5), m.float("PS:BlendingBase").unwrap_or(0.0)],
             tint,
-            up: m.color("PS:UpBlend").filter(|_| m.flag("UP_BLEND_BIAS")),
+            up: m.color("PS:UpBlend").filter(|_| !single && m.flag("UP_BLEND_BIAS")),
             uv_offset: [offset[0], offset[1]],
-            uv_scale: m.color("PS:UvScale").filter(|_| m.flag("UV_TILE")).unwrap_or([1.0; 4]),
+            uv_scale: m.color("PS:UvScale").filter(|_| m.flag("UV_TILE")).map(|s| if single { [s[0], s[1], s[0], s[1]] } else { s }).unwrap_or([1.0; 4]),
             metal_map: m.flag("SPECULARMAP_IS_METALMAP"),
+            single,
         })
     }
 }
@@ -507,7 +524,7 @@ pub fn bake_blend(b: &Blend, packages: &mut TexturePackages, triangles: &[[EnvVe
             let d = sample(i, u[0], u[1]);
             [lin(d[0]), lin(d[1]), lin(d[2])]
         });
-        let albedo: [f32; 3] = std::array::from_fn(|k| lerp(first[k], lin(s1[1]), w));
+        let albedo: [f32; 3] = std::array::from_fn(|k| if b.single { first[k] } else { lerp(first[k], lin(s1[1]), w) });
         let metal = lerp(s0[0], s1[0], w);
         let metal = if b.metal_map { metal } else { metal_from_specular(metal) };
         let rough = lerp(s0[2], s1[2], w);
@@ -736,7 +753,7 @@ mod tests {
             detail_normal: None, trim_emissive: None, trim: true, aux_blend: true, macro_details: true, vertex_ao: true,
             metal_map: true, uv_scale: [1.0; 4], aux_uv: [1.0; 2], aux_params: [0.5, 0.0, 1.0, 1.0, 1.0], aux_tint: [0.5; 4],
             trim_normal_blend: 1.0, detail_params: [1.0; 4], detail_strength: [1.0; 2],
-            tints: [[0.0; 3], [0.1; 3], [0.2; 3], [0.3; 3], [0.4; 3]], multipliers: [[2.0, 3.0, 4.0, 5.0]; 3], emissive: [0.0; 3],
+            tints: [[0.0; 3], [0.1; 3], [0.2; 3], [0.3; 3], [0.4; 3]], multipliers: [[2.0, 3.0, 4.0, 5.0]; 3], emissive: [0.0; 3], diffuse: None,
         };
         // Layer 0.15 (byte 38.25 -> 38): halfway between TintColor0 and TintColor1
         let (tint, m, trim) = arch_vertex(&a, 38);

@@ -117,7 +117,13 @@ family's pixel and vertex permutations (`tools/shadertools`):
   forces `VERTEX_AO` to 0.
 
 - `ArchitecturalFillDeferred` with `TX:UvOnePackMap` but another `DETAILING` mode: the same
-  UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced).
+  UV1 layers with neutral tints (the `TINT_MASK*` mask over them is not reproduced); with
+  `DETAILING=DIFFUSE_MAP` the albedo is `DiffuseMap` (UV0) times the layers' grey, untinted.
+- `PBRFillDeferred` with one pack map (`PACKMAP=PACK_MAP`) and `TINT_COLOR_BLEND` or
+  `TINT_MASK_PACK_MAP_BLEND`: only the tint follows the vertex value, from `TintColor*` to
+  `TintColorBlend*`, baked over UV1 like the two-layer blend.
+- `EffectsPBRFill` `DETAILING=IRIDESCENCE`: the albedo is the plain effects tint; the
+  iridescent cubemap reflection is view-dependent and left out.
 
 Left out: lightmaps, per-object random UV offsets and mesh-scale tiling, distance fades
 and stochastic tiling.
