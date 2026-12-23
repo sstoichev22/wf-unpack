@@ -1419,9 +1419,15 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
     for y in 0..h {
         for xx in 0..w {
             let (u, v) = ((xx as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
-            let tm = mask.as_ref().map_or([0; 4], |i| i.sample(xx, y, w, h)).map(f);
+            let mut tm = mask.as_ref().map_or([0; 4], |i| i.sample(xx, y, w, h)).map(f);
             let wm = mmask.as_ref().map_or(tm, |i| i.sample(xx, y, w, h).map(f));
-            let weights = x.weight_channels.map(|c| wm[c]);
+            let mut weights = x.weight_channels.map(|c| wm[c]);
+            // X1/X2 read only the first one or two layer channels (permutation 420B: mask.r alone)
+            weights[x.layers..].fill(0.0);
+            let skip = usize::from(x.tint_rgba); // RGBA: red is BaseTint -> TintColor0, not a layer
+            for c in &mut tm[x.layers + skip..] {
+                *c = 0.0;
+            }
             // UntintableValueStrength applies where the RGBA mask's red (untintable) is clear
             let untint = (1.0 - if x.weight_channels[0] == 1 { wm[0] } else { tm[0] }).clamp(0.0, 1.0)
                 * x.untintable[2];
@@ -1836,6 +1842,7 @@ mod tests {
             macro_roughness: true,
             curvature: 0.0,
             opacity: None,
+            layers: 3,
         };
         let tints = [[0.25, 0.25, 0.25], [0.5, 0.0, 0.0], [0.0; 3], [0.0; 3]];
         // Red layer only (spec workflow, spec 0.04, grey 0.5, rough 0.3), clean, tinted by T1
