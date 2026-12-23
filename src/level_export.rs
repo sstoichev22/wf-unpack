@@ -171,6 +171,11 @@ impl Materials<'_> {
         ] {
             if let Some(img) = img {
                 self.write(path, suffix, img, &mut mat, slot, report);
+                // Macro AO rides in the metallic-roughness image's red channel
+                if slot == Slot::MetallicRoughness && b.occlusion {
+                    let file = mat.images.last().map(|i| i.1.clone()).unwrap_or_default();
+                    mat.images.push((Slot::Occlusion, file));
+                }
             }
         }
         (mat.base_color_factor, mat.metallic_factor, mat.roughness_factor) = ([1.0; 4], 1.0, 1.0);
