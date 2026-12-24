@@ -126,6 +126,7 @@ C=~/Games/Warframe/Cache.Windows
 wf-unpack list $C/H.Texture.toc --limit 10      # the first files of a package: size, stored size, path
 wf-unpack model /Lotus/Weapons/Tenno/Melee/Swords/PrimeGalatine/PrimeGalatine.fbx      # layout, no files written
 wf-unpack model /Lotus/Weapons/Tenno/Melee/Swords/PrimeGalatine/PrimeGalatine.fbx -o out/   # glTF + PNGs
+wf-unpack model /Lotus/Weapons/Tenno/Melee/Swords/PrimeGalatine/PrimeGalatine.fbx -o out/ --jpeg 90  # opaque non-normal textures as JPEG (about 0.4x the size)
 wf-unpack texture /Lotus/Interface/Icons/Miscellaneous/Kuva.png -o kuva.png
 ```
 

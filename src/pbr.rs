@@ -754,6 +754,39 @@ impl Image {
     pub fn to_png(&self) -> Result<Vec<u8>> {
         crate::texture::encode_png(self.width, self.height, &self.rgba)
     }
+
+    /// Writes `<name>.jpg` when `model --jpeg` is set and the image is opaque and not a normal map
+    /// (JPEG blocks bend normals), else `<name>.png`; returns the file name.
+    pub fn write(&self, dir: &std::path::Path, name: &str) -> Result<String> {
+        let quality = JPEG_QUALITY.load(std::sync::atomic::Ordering::Relaxed);
+        let jpeg = quality > 0 && !name.ends_with("normal") && self.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+        let (file, bytes) = if jpeg {
+            // Packed channels (occlusion, roughness, metalness) keep full chroma resolution
+            let full = name.ends_with("metal_rough");
+            (format!("{name}.jpg"), encode_jpeg(self, quality, full)?)
+        } else {
+            (format!("{name}.png"), self.to_png()?)
+        };
+        std::fs::write(dir.join(&file), bytes)?;
+        // A later bake of the same name may switch format (an effect adds alpha): drop the stale twin
+        let twin = if jpeg { format!("{name}.png") } else { format!("{name}.jpg") };
+        let _ = std::fs::remove_file(dir.join(twin));
+        Ok(file)
+    }
+}
+
+/// `model --jpeg <quality>`: 0 (the default) writes every baked texture as PNG.
+pub static JPEG_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn encode_jpeg(img: &Image, quality: u8, full_chroma: bool) -> Result<Vec<u8>> {
+    let (w, h) = (u16::try_from(img.width)?, u16::try_from(img.height)?);
+    let mut out = Vec::new();
+    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    if full_chroma {
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    }
+    enc.encode(&img.rgba, w, h, jpeg_encoder::ColorType::Rgba)?;
+    Ok(out)
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {
@@ -1621,6 +1654,27 @@ fn bake_char_x4(plan: &Plan, x: &CharX4, loader: &mut Loader) -> Result<(Image, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_uses_jpeg_only_for_opaque_non_normal_images() {
+        let dir = std::env::temp_dir().join(format!("wfu_jpeg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opaque = Image { width: 2, height: 2, rgba: [9, 99, 199, 255].repeat(4) };
+        let clear = Image { width: 2, height: 2, rgba: [9, 99, 199, 128].repeat(4) };
+        assert_eq!(opaque.write(&dir, "a_base").unwrap(), "a_base.png");
+        JPEG_QUALITY.store(90, std::sync::atomic::Ordering::Relaxed);
+        let names = [
+            opaque.write(&dir, "a_base").unwrap(),
+            opaque.write(&dir, "a_metal_rough").unwrap(),
+            opaque.write(&dir, "a_normal").unwrap(),
+            clear.write(&dir, "a_base").unwrap(),
+        ];
+        JPEG_QUALITY.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(names, ["a_base.jpg", "a_metal_rough.jpg", "a_normal.png", "a_base.png"]);
+        assert_eq!(std::fs::read(dir.join("a_metal_rough.jpg")).unwrap()[..2], [0xFF, 0xD8]);
+        assert!(!dir.join("a_base.jpg").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn planet_texel_follows_the_flow_shader() {

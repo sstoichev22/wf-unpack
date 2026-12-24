@@ -119,6 +119,9 @@ enum Command {
         /// Shrink baked textures to at most this many texels wide (bulk exports)
         #[arg(long)]
         max_texture: Option<u32>,
+        /// Write opaque baked textures other than normal maps as JPEG of this quality (1-100)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        jpeg: Option<u8>,
         #[arg(long, default_value = DEFAULT_GAME_DIR)]
         game: PathBuf,
     },
@@ -568,8 +571,10 @@ fn main() -> Result<()> {
             entity,
             vertex_colors,
             max_texture,
+            jpeg,
             game,
         } => {
+            pbr::JPEG_QUALITY.store(jpeg.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             gltf::RAW_VERTEX_COLORS.store(vertex_colors, std::sync::atomic::Ordering::Relaxed);
             pbr::BAKE_CAP.store(max_texture.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
             model_cmd(
@@ -1036,11 +1041,11 @@ fn auto_materials(
             (gltf::Slot::Emissive, "emissive", &baked.emissive),
         ] {
             if let Some(img) = img {
-                let mut file = format!("{}_{suffix}.png", stems[path.as_str()]);
+                let mut name = format!("{}_{suffix}", stems[path.as_str()]);
                 if ao_model && slot == gltf::Slot::MetallicRoughness {
-                    file = format!("{}_{file}", material::output_stem(model_path.trim_end_matches(".fbx")));
+                    name = format!("{}_{name}", material::output_stem(model_path.trim_end_matches(".fbx")));
                 }
-                fs::write(out.join(&file), img.to_png()?)?;
+                let file = img.write(out, &name)?;
                 if slot == gltf::Slot::MetallicRoughness && baked.occlusion {
                     mat.images.push((gltf::Slot::Occlusion, file.clone()));
                 }
@@ -1068,8 +1073,7 @@ fn auto_materials(
                     (gltf::Slot::Emissive, "emissive", b.emissive.as_ref()),
                 ] {
                     if let Some(img) = img {
-                        let file = format!("{stem}_{suffix}.png");
-                        fs::write(out.join(&file), img.to_png()?)?;
+                        let file = img.write(out, &format!("{stem}_{suffix}"))?;
                         mat.images.push((slot, file));
                     }
                 }
@@ -1094,8 +1098,7 @@ fn auto_materials(
                         if let Some(img) = img {
                             // The bake follows this model's UV1, so models sharing a folder must not share it
                             let model = material::output_stem(model_path.trim_end_matches(".fbx"));
-                            let file = format!("{model}_{stem}_{suffix}.png");
-                            fs::write(out.join(&file), img.to_png()?)?;
+                            let file = img.write(out, &format!("{model}_{stem}_{suffix}"))?;
                             if slot == gltf::Slot::MetallicRoughness && b.occlusion {
                                 mat.images.push((gltf::Slot::Occlusion, file.clone()));
                             }
@@ -1104,8 +1107,7 @@ fn auto_materials(
                     }
                     if let Some((img, strength)) = &b.emissive {
                         let model = material::output_stem(model_path.trim_end_matches(".fbx"));
-                        let file = format!("{model}_{stem}_emissive.png");
-                        fs::write(out.join(&file), img.to_png()?)?;
+                        let file = img.write(out, &format!("{model}_{stem}_emissive"))?;
                         mat.images.retain(|(s, _)| *s != gltf::Slot::Emissive);
                         mat.images.push((gltf::Slot::Emissive, file));
                         (mat.emissive_factor, mat.emissive_strength) = ([1.0; 3], *strength);
@@ -1164,8 +1166,7 @@ fn auto_materials(
                         (gltf::Slot::Emissive, "emissive", b.emissive.as_ref()),
                     ] {
                         if let Some(img) = img {
-                            let file = format!("{stem}_{suffix}.png");
-                            fs::write(out.join(&file), img.to_png()?)?;
+                            let file = img.write(out, &format!("{stem}_{suffix}"))?;
                             mat.images.push((slot, file));
                         }
                     }
@@ -1194,9 +1195,8 @@ fn auto_materials(
 /// alpha is coverage, the effect as emission).
 fn apply_fx(baker: &mut pbr::MaterialBaker, fx: &wf_unpack::fxbake::Fx, mat: &mut gltf::Material, out: &Path, stem: &str) -> Result<()> {
     let Some(b) = wf_unpack::fxbake::bake_fx(fx, &mut baker.textures)? else { return Ok(()) };
-    let (base, emissive) = (format!("{stem}_base.png"), format!("{stem}_emissive.png"));
-    fs::write(out.join(&base), b.base_color.to_png()?)?;
-    fs::write(out.join(&emissive), b.emissive.to_png()?)?;
+    let base = b.base_color.write(out, &format!("{stem}_base"))?;
+    let emissive = b.emissive.write(out, &format!("{stem}_emissive"))?;
     // Glass keeps the plain bake's normal and roughness for its reflections
     mat.images.retain(|(s, _)| fx.lit.is_some() && !matches!(s, gltf::Slot::BaseColor | gltf::Slot::Emissive));
     mat.images.extend([(gltf::Slot::BaseColor, base), (gltf::Slot::Emissive, emissive)]);

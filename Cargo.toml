@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 zstd = { version = "0.13", features = ["experimental"] }
 # Shared model types for crossovers with other game rewrites
 rewrite-bridge = { version = "0.4", optional = true }
+jpeg-encoder = "0.7.1"
 
 # The F_NOCACHE hint in cache.rs and the peak memory report of check-levels
 [target.'cfg(unix)'.dependencies]
